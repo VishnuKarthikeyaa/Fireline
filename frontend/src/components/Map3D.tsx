@@ -329,9 +329,15 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
   const mapLibreRef = useRef<maplibregl.Map | null>(null);
   const overlayRef = useRef<MapLibreOverlay | null>(null);
 
+  const [smokeParticles, setSmokeParticles] = useState<SmokeParticle[]>([]);
   const particlesRef = useRef<SmokeParticle[]>([]);
   const isDrawingRef = useRef<boolean>(false);
   const drawSetRef = useRef<Map<string, [number, number]>>(new Map());
+  const deckLayersRef = useRef<Layer[]>([]);
+  const initialZoneRef = useRef<NilgiriZone>(activeZone);
+  useEffect(() => {
+    initialZoneRef.current = activeZone;
+  }, [activeZone]);
 
   const { cellData, minElev, burningSources } = useMemo(() => {
     let minE = Infinity;
@@ -377,7 +383,7 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
       }
     }
     return { cellData: list, minElev: minE, burningSources: burning };
-  }, [grid, mode, activeZone.lat, activeZone.lng]);
+  }, [grid, mode, activeZone]);
 
   // 60fps animation clock + 3D Smoke Plume particle physics (capped at 400 particles)
   useEffect(() => {
@@ -425,8 +431,10 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
           }
         }
         particlesRef.current = nextParticles;
-      } else {
+        setSmokeParticles(nextParticles);
+      } else if (particlesRef.current.length > 0) {
         particlesRef.current = [];
+        setSmokeParticles([]);
       }
 
       setAnimTime(ts * 0.001);
@@ -442,7 +450,7 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [autoOrbit, mode, drawMode, layers.smoke, windDirDeg, windSpeedMs, burningSources]);
+  }, [autoOrbit, mode, drawMode, layers.smoke, windDirDeg, windSpeedMs, burningSources, setViewState]);
 
   const applyPreset = useCallback((preset: CameraPreset) => {
     setAutoOrbit(false);
@@ -451,7 +459,7 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
       transitionDuration: 700,
       transitionInterpolator: ORBIT_TRANSITION,
     });
-  }, []);
+  }, [setViewState]);
 
   // Interactive 3D Firebreak Drawing Pointer Handlers
   const pickGridCell = useCallback(
@@ -689,8 +697,8 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
     }
 
     // 3b. 3D Smoke Plume & Heat Shimmer (PointCloudLayer, max 400 particles)
-    if ((layers.smoke ?? true) && particlesRef.current.length > 0) {
-      const smokePoints: SmokePointDatum[] = particlesRef.current.map((p) => {
+    if ((layers.smoke ?? true) && smokeParticles.length > 0) {
+      const smokePoints: SmokePointDatum[] = smokeParticles.map((p) => {
         const xy = isOffline
           ? gridToLocalXY(p.gx, p.gy)
           : gridToLngLat(p.gx, p.gy, activeZone.lat, activeZone.lng);
@@ -1068,6 +1076,7 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
     agents,
     places,
     wuiZones,
+    smokeParticles,
     recommendedPathway,
     layers,
     mode,
@@ -1083,6 +1092,10 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
     activeZone.lat,
     activeZone.lng,
   ]);
+
+  useEffect(() => {
+    deckLayersRef.current = deckLayers;
+  }, [deckLayers]);
 
   // Initialize MapLibre GL + Esri World Imagery + MapLibreOverlay (Zero API Key)
   useEffect(() => {
@@ -1101,9 +1114,10 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
     if (!mapContainerRef.current) return;
     setMapError(null);
 
+    const z = initialZoneRef.current;
     const map = new maplibregl.Map({
       container: mapContainerRef.current,
-      center: [activeZone.lng, activeZone.lat],
+      center: [z.lng, z.lat],
       zoom: 13.5,
       pitch: 55,
       bearing: 30,
@@ -1134,7 +1148,7 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
 
     const overlay = new MapLibreOverlay({
       interleaved: false,
-      layers: deckLayers,
+      layers: deckLayersRef.current,
     });
     map.addControl(overlay);
 

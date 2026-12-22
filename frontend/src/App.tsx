@@ -33,7 +33,6 @@ import Map3D, {
   type Map3DGridData,
   type Map3DLayerToggles,
   type Map3DMode,
-  type Map3DPlace,
   type WuiZoneStatus,
 } from './components/Map3D';
 
@@ -390,8 +389,6 @@ export default function App() {
   const [history, setHistory] = useState<HistoryPoint[]>([{ tick: 0, baseline: 2, optimized: 2 }]);
 
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
-  const [places, setPlaces] = useState<Map3DPlace[]>([]);
-  const [placesSource, setPlacesSource] = useState<string>('fallback');
   const [retrofitOpen, setRetrofitOpen] = useState<boolean>(false);
   const [uploadedFile, setUploadedFile] = useState<string>('core_reference/terrain.csv');
   const [toast, setToast] = useState<string | null>(null);
@@ -463,32 +460,44 @@ export default function App() {
   );
 
   useEffect(() => {
-    void initScenario(scenario);
-  }, [scenario, initScenario]);
-
-  useEffect(() => {
     let cancelled = false;
-    fetch(`${API_BASE}/api/places?q=fire+station`)
-      .then((r) => (r.ok ? r.json() : null))
+    fetch(`${API_BASE}/api/init/${scenario}`)
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
       .then((data) => {
-        if (!cancelled && data?.places) {
-          setPlaces(data.places);
-          setPlacesSource(data.source ?? 'fallback');
-        }
+        if (cancelled) return;
+        setBackendOnline(true);
+        setTerrain(data.terrain);
+        setBaseline(data.baseline);
+        setOptimized(data.optimized);
+        setWindDir(data.wind_dir_deg);
+        setWindSpeed(data.wind_speed_ms);
+        setTick(0);
+        setDrawBudget(25);
+        if (data.wui?.zones) setWuiZones(data.wui.zones);
+        localHistoryRef.current.clear();
+        localHistoryRef.current.set(0, {
+          baseline: data.baseline,
+          optimized: data.optimized,
+          wui: data.wui?.zones ?? [],
+        });
+        setBlackoutMask(make2D(0));
+        setConflictMask(make2D(0));
+        setPacketsIngested(0);
+        setHistory([
+          {
+            tick: 0,
+            baseline: data.baseline.burned_area_ha,
+            optimized: data.optimized.burned_area_ha,
+          },
+        ]);
       })
       .catch(() => {
-        if (!cancelled) {
-          setPlaces([
-            { title: 'Ooty Fire & Rescue Station', lat: 11.4126, lng: 76.6989, type: 'Fire Station' },
-            { title: 'Nilgiris Forest Division HQ', lat: 11.4064, lng: 76.6932, type: 'Forestry HQ' },
-          ]);
-          setPlacesSource('fallback');
-        }
+        if (!cancelled) setBackendOnline(false);
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [scenario]);
 
   // Query /api/blackout/{scenario}/{checkpoint}
   const inspectCheckpoint = useCallback(
@@ -627,7 +636,9 @@ export default function App() {
     windDir,
     baseline,
     optimized,
+    wuiZones,
     inspectCheckpoint,
+    showToast,
   ]);
 
   useEffect(() => {
@@ -1141,12 +1152,6 @@ export default function App() {
           </div>
 
           <div className="mt-auto pt-2.5 border-t border-slate-200 flex flex-col gap-2">
-            <div className="bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-[11px] font-medium flex items-center justify-between">
-              <span className="text-slate-600">SerpAPI POIs</span>
-              <span className="text-[#16A34A] tabular-nums">
-                {places.length} ({placesSource})
-              </span>
-            </div>
             <button
               type="button"
               onClick={() => setRetrofitOpen(true)}
@@ -1174,7 +1179,6 @@ export default function App() {
                       grid={baselineGrid}
                       agents={baseline.agents}
                       layers={layers}
-                      places={places}
                       wuiZones={wuiZones}
                       selectedAgentId={selectedAgentId}
                       windDirDeg={windDir}
@@ -1196,7 +1200,6 @@ export default function App() {
                       grid={optimizedGrid}
                       agents={optimized.agents}
                       layers={layers}
-                      places={places}
                       wuiZones={wuiZones}
                       recommendedPathway={recommendedPathway}
                       selectedAgentId={selectedAgentId}
@@ -1221,7 +1224,6 @@ export default function App() {
                     grid={optimizedGrid}
                     agents={optimized.agents}
                     layers={layers}
-                    places={places}
                     wuiZones={wuiZones}
                     recommendedPathway={recommendedPathway}
                     selectedAgentId={selectedAgentId}

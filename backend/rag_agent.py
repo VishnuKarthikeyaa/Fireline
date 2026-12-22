@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import heapq
+import json
 import math
 import re
 from pathlib import Path
@@ -12,7 +13,8 @@ import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-from .adapter import DATA_DIR, GRID_SIZE, STATE_BURNING, STATE_NONFLAMMABLE, TerrainData
+from .adapter import DATA_DIR, GRID_SIZE, STATE_BURNING, TerrainData
+from .adaption_client import generate_tactical_response
 from .agents import SimulationState
 from .physics import wind_from_to_vector
 
@@ -282,6 +284,41 @@ class OfflineRagAgent:
         top_score = citations[0]["score"] if citations else 0.0
         confidence = round(min(0.98, max(0.45, 0.55 + top_score * 0.65)), 3)
 
+        engine = "offline_fallback"
+        system_prompt = (
+            "You are a wildfire tactical dispatch assistant for the Nilgiri Forest Digital Twin. "
+            "Synthesize concise, actionable resource_allocation and reasoning grounded ONLY in the "
+            "provided SOP citations, WUI TTI alerts, unit capacities, and A* pathway. "
+            "Respond strictly in JSON with keys: resource_allocation, reasoning."
+        )
+        user_context = json.dumps({
+            "query": query,
+            "unit_id": unit_label,
+            "pathway_points": len(pathway),
+            "steep_slope_cells_gt25": steep_count,
+            "wind_from_deg": round(wind_dir_deg, 1),
+            "wind_speed_ms": round(wind_speed_ms, 1),
+            "active_fire_cells": sim_state.active_cells,
+            "water_reserve_pct": reserve_pct,
+            "ready_units": len(ready_units),
+            "cooldown_units": len(cooldown_units),
+            "wui_highest_alert": wui_alert,
+            "wui_zones": wui_status.get("zones", []) if wui_status else [],
+            "sop_citations": citations,
+        })
+
+        ai_raw = generate_tactical_response(system_prompt, user_context, timeout=6.0)
+        if ai_raw:
+            engine = "adaption_ai"
+            try:
+                parsed = json.loads(ai_raw)
+                if isinstance(parsed.get("resource_allocation"), str) and parsed["resource_allocation"].strip():
+                    alloc_note = parsed["resource_allocation"].strip()
+                if isinstance(parsed.get("reasoning"), str) and parsed["reasoning"].strip():
+                    reasoning = parsed["reasoning"].strip()
+            except json.JSONDecodeError:
+                reasoning = ai_raw
+
         return {
             "unit_id": unit_label,
             "recommended_pathway": pathway,
@@ -289,4 +326,5 @@ class OfflineRagAgent:
             "reasoning": reasoning,
             "citations": citations,
             "confidence": confidence,
+            "engine": engine,
         }

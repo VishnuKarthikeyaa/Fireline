@@ -21,6 +21,7 @@ export interface RagReasonResponse {
   reasoning: string;
   citations: RagCitation[];
   confidence: number;
+  engine?: 'adaption_ai' | 'offline_fallback' | string;
 }
 
 export interface IntelligenceDockProps {
@@ -87,6 +88,7 @@ export const IntelligenceDock: React.FC<IntelligenceDockProps> = ({
           },
         ],
         confidence: 0.75,
+        engine: 'offline_fallback',
       };
       setResult(fallback);
       onPathwayRecommended?.(fallback.recommended_pathway);
@@ -123,17 +125,35 @@ export const IntelligenceDock: React.FC<IntelligenceDockProps> = ({
     }
   };
 
+  const activeEngine = result?.engine === 'adaption_ai' ? 'adaption_ai' : 'offline_fallback';
+
   return (
     <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-sm flex flex-col gap-2.5">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-medium uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
-          <BookOpen className="w-3.5 h-3.5 text-[#16A34A]" strokeWidth={1.75} />
-          Copilot
-        </span>
+        <div className="flex items-center gap-1.5 min-w-0">
+          <BookOpen className="w-3.5 h-3.5 text-[#16A34A] shrink-0" strokeWidth={1.75} />
+          <span className="text-xs font-medium uppercase tracking-wider text-slate-600 truncate">
+            Copilot
+          </span>
+          <span
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium whitespace-nowrap ${
+              activeEngine === 'adaption_ai'
+                ? 'bg-emerald-50 text-emerald-700'
+                : 'bg-amber-50 text-amber-700'
+            }`}
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                activeEngine === 'adaption_ai' ? 'bg-[#16A34A]' : 'bg-[#D97706]'
+              }`}
+            />
+            {activeEngine === 'adaption_ai' ? 'Adaption AI' : 'Offline Fallback'}
+          </span>
+        </div>
         <button
           type="button"
           onClick={() => setKbOpen((o) => !o)}
-          className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 flex items-center gap-1 transition-colors"
+          className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 flex items-center gap-1 transition-colors shrink-0"
         >
           <Plus className="w-3 h-3 text-[#16A34A]" strokeWidth={1.75} />
           Update KB

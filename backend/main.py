@@ -3,12 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
-import os
-from pathlib import Path
 from typing import Any, Literal
-import urllib.parse
-import urllib.request
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -23,6 +18,7 @@ from .adapter import (
 )
 from .agents import SimulationState, load_fleet_from_csv, step_simulation_pair
 from .blackout import reconstruct_and_forecast
+from .intelligence import generate_sitrep_report
 from .physics import compute_risk_fields, wind_from_to_vector
 from .rag_agent import OfflineRagAgent
 from .tactical_ext import TacticalExtensionState, compute_wui_risk
@@ -277,87 +273,6 @@ def api_compare() -> dict[str, Any]:
     }
 
 
-def _get_serpapi_key() -> str | None:
-    """Resolve SERPAPI_API_KEY from environment or local .env files."""
-    if os.environ.get("SERPAPI_API_KEY"):
-        return os.environ["SERPAPI_API_KEY"].strip()
-    root = Path(__file__).resolve().parent.parent
-    for env_path in (root / ".env", root / "frontend" / ".env"):
-        if env_path.exists():
-            for line in env_path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if line.startswith("SERPAPI_API_KEY=") or line.startswith("VITE_SERPAPI_API_KEY="):
-                    val = line.split("=", 1)[1].strip().strip('"').strip("'")
-                    if val:
-                        return val
-    return None
-
-
-@app.get("/api/places")
-def api_places(
-    q: str = Query(default="fire station"),
-    lat: float = Query(default=11.4102),
-    lng: float = Query(default=76.6950),
-) -> dict[str, Any]:
-    """Query SerpAPI Google Maps endpoint for nearby tactical POIs around Ooty."""
-    fallback_places = [
-        {"title": "Ooty Fire & Rescue Station", "lat": 11.4126, "lng": 76.6989, "type": "Fire Station", "address": "Udhagamandalam, TN"},
-        {"title": "Nilgiris Forest Division HQ", "lat": 11.4064, "lng": 76.6932, "type": "Forestry HQ", "address": "Charing Cross, Ooty"},
-        {"title": "Doddabetta Watchtower", "lat": 11.4012, "lng": 76.7358, "type": "Lookout", "address": "Doddabetta Peak, Nilgiris"},
-    ]
-
-    api_key = _get_serpapi_key()
-    if not api_key:
-        return {
-            "source": "fallback",
-            "endpoint": "https://serpapi.com/search?engine=google_maps",
-            "query": q,
-            "places": fallback_places,
-            "note": "Set SERPAPI_API_KEY in .env to fetch live SerpAPI Google Maps POIs.",
-        }
-
-    params = urllib.parse.urlencode({
-        "engine": "google_maps",
-        "q": q,
-        "ll": f"@{lat},{lng},13z",
-        "type": "search",
-        "api_key": api_key,
-    })
-    url = f"https://serpapi.com/search?{params}"
-
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "FIRELINE-TWIN/1.0"})
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        local_results = payload.get("local_results", [])
-        places = []
-        for item in local_results[:8]:
-            gps = item.get("gps_coordinates") or {}
-            if "latitude" in gps and "longitude" in gps:
-                places.append({
-                    "title": item.get("title", "Unknown POI"),
-                    "lat": float(gps["latitude"]),
-                    "lng": float(gps["longitude"]),
-                    "type": item.get("type", q),
-                    "address": item.get("address", ""),
-                    "rating": item.get("rating"),
-                })
-        return {
-            "source": "serpapi",
-            "endpoint": "https://serpapi.com/search?engine=google_maps",
-            "query": q,
-            "places": places or fallback_places,
-        }
-    except Exception as exc:
-        return {
-            "source": "fallback",
-            "endpoint": "https://serpapi.com/search?engine=google_maps",
-            "query": q,
-            "places": fallback_places,
-            "note": f"SerpAPI request failed ({exc}); serving fallback POIs.",
-        }
-
-
 class CopilotRequest(BaseModel):
     """Natural-language tactical copilot prompt."""
 
@@ -418,18 +333,23 @@ def api_report() -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Simulation not initialized.")
 
     cmp_data = api_compare()
-    return {
-        "title": "FIRELINE TWIN — Mission Benchmark Report",
-        "scenario": _SESSION.scenario,
-        "tick": _SESSION.optimized.tick,
-        "wind": {
-            "wind_from_deg": _SESSION.wind_dir_deg,
-            "wind_speed_ms": _SESSION.wind_speed_ms,
-            "wind_shifted": _SESSION.wind_shifted,
-        },
-        "comparison": cmp_data,
-        "fleet": [a.to_dict() for a in _SESSION.optimized.agents],
-    }
+    wx, wy = wind_from_to_vector(_SESSION.wind_dir_deg)
+    wui_status = compute_wui_risk(
+        _SESSION.optimized.cells,
+        wx * _SESSION.wind_speed_ms,
+        wy * _SESSION.wind_speed_ms,
+        _SESSION.optimized.tick,
+    )
+    return generate_sitrep_report(
+        scenario=_SESSION.scenario,
+        tick=_SESSION.optimized.tick,
+        wind_dir_deg=_SESSION.wind_dir_deg,
+        wind_speed_ms=_SESSION.wind_speed_ms,
+        wind_shifted=_SESSION.wind_shifted,
+        cmp_data=cmp_data,
+        wui_status=wui_status,
+        fleet=[a.to_dict() for a in _SESSION.optimized.agents],
+    )
 
 
 class CustomFirebreakRequest(BaseModel):
