@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query
@@ -25,19 +26,23 @@ from .tactical_ext import TacticalExtensionState, compute_wui_risk
 
 app = FastAPI(title="FIRELINE TWIN Backend", version="1.0.0")
 
+_raw_origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
+_allowed_origins = [o.strip().rstrip("/") for o in _raw_origins.split(",") if o.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://localhost:5173",
-        "http://127.0.0.1:3000",
-        "http://127.0.0.1:5173",
-        "*",
-    ],
+    allow_origins=_allowed_origins,
+    allow_origin_regex=r"https://.*\.netlify\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    """Lightweight health check endpoint for Render."""
+    return {"status": "ok"}
 
 
 @dataclass

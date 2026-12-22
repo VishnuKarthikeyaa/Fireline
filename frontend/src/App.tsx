@@ -27,6 +27,7 @@ import {
   Wind,
   X,
 } from 'lucide-react';
+import { API_BASE } from './config';
 import IntelligenceDock from './components/IntelligenceDock';
 import Map3D, {
   type Map3DAgent,
@@ -39,11 +40,6 @@ import Map3D, {
 // ============================================================================
 // CONSTANTS & TYPES
 // ============================================================================
-const CONFIGURED_API_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim().replace(/\/+$/, '');
-const IS_LOCAL_HOST =
-  typeof window !== 'undefined' &&
-  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
-const API_BASE = CONFIGURED_API_URL || (IS_LOCAL_HOST ? 'http://localhost:8000' : '');
 const GRID_SIZE = 64;
 const MAX_TICKS = 72;
 const CHECKPOINTS = [18, 30, 42, 54, 66];
@@ -409,25 +405,10 @@ export default function App() {
     async (sc: ScenarioId) => {
       setIsPlaying(false);
       setPendingWindShiftDeg(null);
-      if (!API_BASE) {
-        setBackendOnline(false);
-        const mock = createMockSession(sc);
-        setTerrain(mock.terrain);
-        setBaseline(mock.baseline);
-        setOptimized(mock.optimized);
-        setWindDir(mock.windDir);
-        setWindSpeed(mock.windSpeed);
-        setTick(0);
-        setDrawBudget(25);
-        setBlackoutMask(mock.blackoutMask);
-        setConflictMask(mock.conflictMask);
-        setPacketsIngested(140);
-        setHistory([{ tick: 0, baseline: 2, optimized: 2 }]);
-        return;
-      }
       try {
         const res = await fetch(`${API_BASE}/api/init/${sc}`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         setBackendOnline(true);
         setTerrain(data.terrain);
@@ -480,10 +461,15 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!API_BASE) return;
     let cancelled = false;
     fetch(`${API_BASE}/api/init/${scenario}`)
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then((res) => {
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) {
+          return Promise.reject(new Error(`HTTP ${res.status}`));
+        }
+        return res.json();
+      })
       .then((data) => {
         if (cancelled) return;
         setBackendOnline(true);
