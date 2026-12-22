@@ -1,0 +1,42 @@
+{
+  "trials": 30,
+  "wind_shift_tick": 12,
+  "results": [
+    {
+      "strategy": "baseline",
+      "trials": 30,
+      "burned_area_ha_mean": 10.6,
+      "burned_area_ha_ci95": 0.32,
+      "containment_min_mean": 55.0,
+      "containment_min_ci95": 1.9,
+      "resource_used_mean": 5.43,
+      "resource_used_ci95": 1.14,
+      "travel_distance_km_mean": 20.87,
+      "travel_distance_km_ci95": 0.75
+    },
+    {
+      "strategy": "optimized",
+      "trials": 30,
+      "burned_area_ha_mean": 10.3,
+      "burned_area_ha_ci95": 0.42,
+      "containment_min_mean": 50.67,
+      "containment_min_ci95": 1.68,
+      "resource_used_mean": 5.27,
+      "resource_used_ci95": 0.94,
+      "travel_distance_km_mean": 19.79,
+      "travel_distance_km_ci95": 0.89
+    },
+    {
+      "strategy": "optimized_firebreaks",
+      "trials": 30,
+      "burned_area_ha_mean": 13.03,
+      "burned_area_ha_ci95": 0.95,
+      "containment_min_mean": 66.33,
+      "containment_min_ci95": 5.05,
+      "resource_used_mean": 41.47,
+      "resource_used_ci95": 5.3,
+      "travel_distance_km_mean": 24.17,
+      "travel_distance_km_ci95": 0.69
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+strategy,trials,burned_area_ha_mean,burned_area_ha_ci95,containment_min_mean,containment_min_ci95,resource_used_mean,resource_used_ci95,travel_distance_km_mean,travel_distance_km_ci95
+baseline,30,10.6,0.32,55.0,1.9,5.43,1.14,20.87,0.75
+optimized,30,10.3,0.42,50.67,1.68,5.27,0.94,19.79,0.89
+optimized_firebreaks,30,13.03,0.95,66.33,5.05,41.47,5.3,24.17,0.69
