@@ -128,15 +128,27 @@ export const IntelligenceDock: React.FC<IntelligenceDockProps> = ({
   const activeEngine = result?.engine === 'adaption_ai' ? 'adaption_ai' : 'offline_fallback';
 
   return (
-    <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-sm flex flex-col gap-2.5">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <BookOpen className="w-3.5 h-3.5 text-[#16A34A] shrink-0" strokeWidth={1.75} />
-          <span className="text-xs font-medium uppercase tracking-wider text-slate-600 truncate">
-            Copilot
-          </span>
+    <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-sm flex flex-col gap-2.5 shrink-0">
+      <div className="flex flex-col gap-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <BookOpen className="w-3.5 h-3.5 text-[#16A34A] shrink-0" strokeWidth={1.75} />
+            <span className="whitespace-nowrap font-semibold text-xs tracking-wider text-slate-800 uppercase">
+              COPILOT
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setKbOpen((o) => !o)}
+            className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap"
+          >
+            <Plus className="w-3 h-3 text-[#16A34A]" strokeWidth={1.75} />
+            Update KB
+          </button>
+        </div>
+        <div className="flex items-center justify-between">
           <span
-            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium whitespace-nowrap ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-medium whitespace-nowrap ${
               activeEngine === 'adaption_ai'
                 ? 'bg-emerald-50 text-emerald-700'
                 : 'bg-amber-50 text-amber-700'
@@ -150,14 +162,6 @@ export const IntelligenceDock: React.FC<IntelligenceDockProps> = ({
             {activeEngine === 'adaption_ai' ? 'Adaption AI' : 'Offline Fallback'}
           </span>
         </div>
-        <button
-          type="button"
-          onClick={() => setKbOpen((o) => !o)}
-          className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 flex items-center gap-1 transition-colors shrink-0"
-        >
-          <Plus className="w-3 h-3 text-[#16A34A]" strokeWidth={1.75} />
-          Update KB
-        </button>
       </div>
 
       {kbOpen && (
@@ -209,7 +213,7 @@ export const IntelligenceDock: React.FC<IntelligenceDockProps> = ({
         <button
           type="submit"
           disabled={loading}
-          className="px-3 py-1.5 rounded-full bg-[#111827] hover:bg-slate-800 text-white disabled:opacity-50 transition-colors"
+          className="px-3 py-1.5 rounded-full bg-[#111827] hover:bg-slate-800 text-white disabled:opacity-50 transition-colors shrink-0"
           title="Run RAG Reasoning"
         >
           <Send className="w-3.5 h-3.5" strokeWidth={1.75} />

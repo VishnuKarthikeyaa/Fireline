@@ -1180,6 +1180,7 @@ export default function App() {
                       agents={baseline.agents}
                       layers={layers}
                       wuiZones={wuiZones}
+                      roleBadge={{ label: 'BASELINE', color: 'red' }}
                       selectedAgentId={selectedAgentId}
                       windDirDeg={windDir}
                       windSpeedMs={windSpeed}
@@ -1202,6 +1203,7 @@ export default function App() {
                       layers={layers}
                       wuiZones={wuiZones}
                       recommendedPathway={recommendedPathway}
+                      roleBadge={{ label: 'OPTIMIZED', color: 'green' }}
                       selectedAgentId={selectedAgentId}
                       windDirDeg={windDir}
                       windSpeedMs={windSpeed}
@@ -1226,6 +1228,7 @@ export default function App() {
                     layers={layers}
                     wuiZones={wuiZones}
                     recommendedPathway={recommendedPathway}
+                    roleBadge={{ label: 'OPTIMIZED', color: 'green' }}
                     selectedAgentId={selectedAgentId}
                     windDirDeg={windDir}
                     windSpeedMs={windSpeed}
@@ -1270,26 +1273,26 @@ export default function App() {
                 }}
                 className="w-full accent-[#D97706] h-1.5 bg-slate-200 rounded-full cursor-pointer"
               />
-              <div className="flex items-center justify-between text-[10px] text-slate-500 font-medium tabular-nums">
-                <span>T=0</span>
-                <div className="flex items-center gap-2">
-                  {CHECKPOINTS.map((cp) => (
-                    <button
-                      key={cp}
-                      type="button"
-                      onClick={() => void inspectCheckpoint(cp)}
-                      className={`text-[10px] font-medium px-2.5 py-0.5 rounded-full transition-colors ${
-                        tick >= cp
-                          ? 'bg-[#111827] text-white'
-                          : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
-                      }`}
-                      title={`Inspect causal blackout & 30m/60m forecast at T=${cp}`}
-                    >
-                      T-{cp}
-                    </button>
-                  ))}
-                </div>
-                <span>T={MAX_TICKS}</span>
+              <div className="relative w-full h-5 text-[10px] text-slate-500 font-medium tabular-nums">
+                {CHECKPOINTS.map((cp) => (
+                  <button
+                    key={cp}
+                    type="button"
+                    onClick={() => void inspectCheckpoint(cp)}
+                    style={{ left: `${(cp / MAX_TICKS) * 100}%`, transform: 'translateX(-50%)' }}
+                    className={`absolute top-0 text-[10px] font-medium px-2 py-0.5 rounded-full transition-colors whitespace-nowrap ${
+                      tick >= cp
+                        ? 'bg-[#111827] text-white'
+                        : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+                    }`}
+                    title={`Inspect causal blackout & 30m/60m forecast at T=${cp}`}
+                  >
+                    T={cp}
+                  </button>
+                ))}
+                <span className="absolute right-0 top-0.5 text-[10px] text-slate-400">
+                  T={MAX_TICKS}
+                </span>
               </div>
             </div>
           </div>
@@ -1298,8 +1301,8 @@ export default function App() {
         {/* ---------------------------------------------------------------- */}
         {/* 3. RIGHT PANEL (300px)                                           */}
         {/* ---------------------------------------------------------------- */}
-        <aside className="w-[300px] shrink-0 bg-white border-l border-slate-200 p-3 flex flex-col gap-3 overflow-y-auto">
-          <div>
+        <aside className="w-[300px] shrink-0 bg-white border-l border-slate-200 p-3 flex flex-col gap-3 overflow-y-auto min-h-0">
+          <div className="shrink-0">
             <div className="text-xs font-medium uppercase tracking-wider text-slate-600 mb-2 flex items-center gap-1.5">
               <Activity className="w-3.5 h-3.5 text-[#16A34A]" strokeWidth={1.75} />
               KPI Deltas (Opt vs Base)
@@ -1354,7 +1357,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-sm">
+          <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-sm shrink-0">
             <div className="flex items-center justify-between mb-2 text-xs font-medium">
               <span className="text-slate-600 uppercase tracking-wider">Burned Area (ha)</span>
               <div className="flex gap-2.5 text-[11px]">
@@ -1378,7 +1381,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-sm">
+          <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-sm shrink-0">
             <div className="text-xs font-medium uppercase tracking-wider text-slate-600 mb-2 flex items-center justify-between">
               <span>WUI Evacuation</span>
               <span className="text-[10px] text-slate-400">TTI (min)</span>
@@ -1392,7 +1395,7 @@ export default function App() {
                   <span className="text-slate-700 font-medium truncate pr-2">{z.name}</span>
                   <div className="flex items-center gap-1.5 shrink-0 tabular-nums">
                     <span className="text-slate-500 text-[11px]">
-                      {z.tti_min !== null ? `${z.tti_min}m` : '--'}
+                      {z.tti_min !== null ? `${z.tti_min} min` : '--'}
                     </span>
                     <span
                       className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
@@ -1411,15 +1414,15 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex-1 flex flex-col min-h-0">
-            <div className="text-xs font-medium uppercase tracking-wider text-slate-600 mb-2 flex items-center justify-between">
+          <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-sm flex flex-col gap-2 shrink-0">
+            <div className="text-xs font-medium uppercase tracking-wider text-slate-600 flex items-center justify-between">
               <span className="flex items-center gap-1.5">
                 <Shield className="w-3.5 h-3.5 text-[#16A34A]" strokeWidth={1.75} />
                 Fleet Roster
               </span>
               <span className="tabular-nums text-[11px] text-slate-500">{optimized.agents.length} units</span>
             </div>
-            <div className="flex flex-col gap-1.5 overflow-y-auto pr-0.5">
+            <div className="flex flex-col gap-1.5">
               {optimized.agents.map((ag: Map3DAgent) => {
                 const isSel = selectedAgentId === ag.id;
                 const cap = ag.capacity ?? 0;
@@ -1431,7 +1434,7 @@ export default function App() {
                     key={ag.id}
                     type="button"
                     onClick={() => setSelectedAgentId(isSel ? null : ag.id)}
-                    className={`w-full text-left p-2.5 rounded-xl bg-white border transition-all shadow-sm ${
+                    className={`w-full text-left py-1.5 px-2.5 rounded-lg bg-white border transition-all ${
                       isSel
                         ? 'border-[#111827] ring-1 ring-[#111827]'
                         : 'border-slate-200 hover:bg-slate-50'
@@ -1470,7 +1473,7 @@ export default function App() {
           </div>
 
           {explainInfo && (
-            <div className="bg-white border border-slate-200 rounded-xl p-2.5 shadow-sm text-xs tabular-nums">
+            <div className="bg-white border border-slate-200 rounded-xl p-2.5 shadow-sm text-xs tabular-nums shrink-0">
               <div className="text-[#16A34A] font-semibold mb-1">
                 XAI Cell ({explainInfo.cell[0]}, {explainInfo.cell[1]})
               </div>

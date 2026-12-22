@@ -22,10 +22,9 @@ import {
   AlertTriangle,
   Compass,
   Crosshair,
-  Globe,
   Layers,
-  Mountain,
   RotateCw,
+  X,
 } from 'lucide-react';
 
 // ============================================================================
@@ -137,6 +136,7 @@ export interface Map3DProps {
   places?: Map3DPlace[];
   wuiZones?: WuiZoneStatus[];
   recommendedPathway?: [number, number][];
+  roleBadge?: { label: string; color: 'red' | 'green' };
   selectedAgentId?: string | null;
   windDirDeg?: number;
   windSpeedMs?: number;
@@ -283,6 +283,7 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
   places = [],
   wuiZones = [],
   recommendedPathway = [],
+  roleBadge,
   selectedAgentId = null,
   windDirDeg = 0,
   windSpeedMs = 0,
@@ -561,7 +562,7 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
 
     const result: Layer[] = [];
 
-    // 1. Base 3D Terrain Grid (Circular/oval cylinders in matte black)
+    // 1. Base 3D Terrain Grid (Slate #1E293B -> #334155 elevation ramp for clear ridge contrast)
     if (isOffline || layers.terrain) {
       result.push(
         new ColumnLayer<CellDatum>({
@@ -575,8 +576,12 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
           getPosition: (d) => [d.position[0], d.position[1], 0],
           getElevation: (d) => (isOffline ? d.elev : 4),
           getFillColor: (d) => {
-            if (d.state === STATE_NONFLAMMABLE) return [24, 24, 27, 235];
-            return isOffline ? [10, 10, 12, 230] : [10, 10, 12, 165];
+            if (d.state === STATE_NONFLAMMABLE) return [15, 23, 42, 235];
+            const eNorm = Math.min(1, d.elev / 650);
+            const r = Math.round(30 + eNorm * 21);
+            const g = Math.round(41 + eNorm * 24);
+            const b = Math.round(59 + eNorm * 26);
+            return [r, g, b, isOffline ? 240 : 165];
           },
           onHover: (info) => {
             setHoveredCell((info.object as CellDatum | undefined) ?? null);
@@ -996,21 +1001,23 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
           id: 'wui-zone-labels',
           data: wuiData,
           coordinateSystem: coordSys,
-          getPosition: (d) => [d.pos3D[0], d.pos3D[1], d.pos3D[2] + 95],
-          getPixelOffset: (_d, { index }) => [0, -12 - (index % 2) * 14],
+          billboard: true,
+          characterSet: 'auto',
+          getPosition: (d) => [d.pos3D[0], d.pos3D[1], d.pos3D[2] + 140],
+          getPixelOffset: (_d, { index }) => [0, -10 - (index % 2) * 14],
           getText: (d) => {
             const shortName = d.name
               .replace('Town ', '')
               .replace(' Road', '')
               .replace('Settlement ', '')
               .replace(' Station', '');
-            return `${shortName} • ${d.tti_min !== null ? `${Math.round(d.tti_min)}m` : d.status}`;
+            return `${shortName} - ${d.tti_min !== null ? `${Math.round(d.tti_min)} min` : d.status}`;
           },
           fontFamily: 'Inter, system-ui, sans-serif',
           fontWeight: 600,
           getSize: 11,
           getColor: [255, 255, 255, 245],
-          getBackgroundColor: [15, 23, 42, 210],
+          getBackgroundColor: [15, 23, 42, 220],
           background: true,
           backgroundPadding: [6, 3],
         })
@@ -1218,7 +1225,25 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
     >
       {/* Top-Left Unified Frosted-White Map Header */}
       <div className="absolute top-3 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
-        <div className="flex items-center gap-2 bg-white/90 backdrop-blur-md border border-slate-200 rounded-full px-3 py-1.5 shadow-sm pointer-events-auto whitespace-nowrap">
+        <div className="flex items-center gap-2 bg-white/90 backdrop-blur-md border border-slate-200 rounded-full px-3 py-1 shadow-sm pointer-events-auto whitespace-nowrap">
+          {roleBadge && (
+            <>
+              <span
+                className={`inline-flex items-center gap-1.5 text-[11px] font-semibold tracking-tight ${
+                  roleBadge.color === 'red' ? 'text-[#DC2626]' : 'text-[#16A34A]'
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    roleBadge.color === 'red' ? 'bg-[#DC2626]' : 'bg-[#16A34A]'
+                  }`}
+                />
+                {roleBadge.label}
+              </span>
+              <span className="text-slate-300">|</span>
+            </>
+          )}
+
           <select
             value={zoneId}
             onChange={(e) => setZoneId(e.target.value as NilgiriZone['id'])}
@@ -1231,33 +1256,6 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
               </option>
             ))}
           </select>
-
-          <span className="text-slate-300">|</span>
-
-          <button
-            type="button"
-            onClick={() => setMode('offline')}
-            className={`flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-colors whitespace-nowrap ${
-              mode === 'offline'
-                ? 'bg-[#111827] text-white'
-                : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
-            }`}
-          >
-            <Mountain className="w-3 h-3" strokeWidth={1.75} />
-            OFFLINE 3D
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode('satellite')}
-            className={`flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-colors whitespace-nowrap ${
-              mode !== 'offline'
-                ? 'bg-[#111827] text-white'
-                : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
-            }`}
-          >
-            <Globe className="w-3 h-3" strokeWidth={1.75} />
-            SATELLITE 3D
-          </button>
 
           {mode === 'offline' && (
             <>
@@ -1291,7 +1289,7 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
           )}
         </div>
 
-        <div className="flex items-center gap-2 bg-white/90 backdrop-blur-md border border-slate-200 rounded-full px-3 py-1.5 text-[11px] font-medium tabular-nums text-slate-700 shadow-sm pointer-events-auto whitespace-nowrap">
+        <div className="flex items-center gap-2 bg-white/90 backdrop-blur-md border border-slate-200 rounded-full px-3 py-1 text-[11px] font-medium tabular-nums text-slate-700 shadow-sm pointer-events-auto whitespace-nowrap">
           <Layers className="w-3.5 h-3.5 text-[#16A34A]" strokeWidth={1.75} />
           <span>64×64×100m</span>
           <span className="text-slate-300">|</span>
@@ -1351,42 +1349,52 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
 
       {/* Floating 3D Cell Inspector HUD on Hover */}
       {hoveredCell && (
-        <div className="absolute bottom-14 left-3 z-20 bg-white/95 backdrop-blur-md border border-slate-200 rounded-xl p-3 w-[225px] pointer-events-none shadow-sm text-slate-900">
-          <div className="flex items-center justify-between border-b border-slate-200 pb-1.5 mb-2">
-            <span className="text-[11px] font-semibold tracking-tight text-slate-900 flex items-center gap-1">
+        <div className="absolute bottom-14 left-3 z-20 bg-white/95 backdrop-blur-md border border-slate-200 rounded-xl p-2.5 max-w-[230px] shadow-sm text-slate-900">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-1.5 mb-2">
+            <span className="text-[11px] font-semibold tracking-tight text-slate-900 flex items-center gap-1 whitespace-nowrap">
               <Crosshair className="w-3 h-3 text-[#16A34A]" strokeWidth={1.75} />
               CELL ({hoveredCell.x}, {hoveredCell.y})
             </span>
-            <span
-              className={`text-[9px] px-2 py-0.5 rounded-full font-medium ${
-                hoveredCell.blackout === 1
-                  ? 'bg-slate-100 text-slate-700'
+            <div className="flex items-center gap-1">
+              <span
+                className={`text-[9px] px-1.5 py-0.5 rounded-full font-medium ${
+                  hoveredCell.blackout === 1
+                    ? 'bg-slate-100 text-slate-700'
+                    : hoveredCell.conflict === 1
+                    ? 'bg-red-50 text-red-700'
+                    : 'bg-emerald-50 text-emerald-700'
+                }`}
+              >
+                {hoveredCell.blackout === 1
+                  ? 'BLACKOUT'
                   : hoveredCell.conflict === 1
-                  ? 'bg-red-50 text-red-700'
-                  : 'bg-emerald-50 text-emerald-700'
-              }`}
-            >
-              {hoveredCell.blackout === 1
-                ? 'BLACKOUT'
-                : hoveredCell.conflict === 1
-                ? 'CONFLICT'
-                : 'NOMINAL'}
-            </span>
+                  ? 'CONFLICT'
+                  : 'NOMINAL'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setHoveredCell(null)}
+                className="w-4 h-4 rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-400 hover:text-slate-700"
+                title="Close Inspector"
+              >
+                <X className="w-3 h-3" strokeWidth={1.75} />
+              </button>
+            </div>
           </div>
-          <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-[10px] font-medium tabular-nums">
-            <div className="flex justify-between">
+          <div className="grid grid-cols-2 gap-x-5 gap-y-1 text-[11px] font-medium tabular-nums">
+            <div className="flex justify-between gap-2">
               <span className="text-slate-500">ELEV</span>
               <span className="text-slate-900">{Math.round(hoveredCell.rawElev)}m</span>
             </div>
-            <div className="flex justify-between">
+            <div className="flex justify-between gap-2">
               <span className="text-slate-500">FUEL</span>
               <span className="text-[#16A34A]">{Math.round(hoveredCell.fuel * 100)}%</span>
             </div>
-            <div className="flex justify-between">
+            <div className="flex justify-between gap-2">
               <span className="text-slate-500">P(30m)</span>
               <span className="text-[#D97706]">{Math.round(hoveredCell.risk30 * 100)}%</span>
             </div>
-            <div className="flex justify-between">
+            <div className="flex justify-between gap-2">
               <span className="text-slate-500">P(60m)</span>
               <span className="text-[#DC2626]">{Math.round(hoveredCell.risk60 * 100)}%</span>
             </div>
@@ -1395,24 +1403,24 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
       )}
 
       {/* Bottom-Left Compact Frosted-White Legend */}
-      <div className="absolute bottom-3 left-3 z-20 bg-white/90 backdrop-blur-md border border-slate-200 rounded-full px-4 py-1.5 flex items-center justify-center gap-4 whitespace-nowrap text-xs font-medium text-slate-700 shadow-sm">
-        <span className="flex items-center gap-1.5">
+      <div className="absolute bottom-3 left-3 z-20 bg-white/90 backdrop-blur-md border border-slate-200 rounded-full px-3 py-1 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 max-w-[calc(100%-16px)] text-[11px] font-medium text-slate-700 shadow-sm">
+        <span className="flex items-center gap-1 whitespace-nowrap">
           <span className="w-2 h-2 rounded-full bg-[#FF6B00]" />
           Fire
         </span>
-        <span className="flex items-center gap-1.5">
+        <span className="flex items-center gap-1 whitespace-nowrap">
           <span className="w-2 h-2 rounded-full bg-[#475569]" />
           Charred
         </span>
-        <span className="flex items-center gap-1.5">
+        <span className="flex items-center gap-1 whitespace-nowrap">
           <span className="w-2 h-2 rounded-full bg-[#22C55E]" />
           Firebreak
         </span>
-        <span className="flex items-center gap-1.5">
+        <span className="flex items-center gap-1 whitespace-nowrap">
           <span className="w-2 h-2 rounded-full bg-[#EAB308]" />
           30m/60m Risk
         </span>
-        <span className="flex items-center gap-1.5">
+        <span className="flex items-center gap-1 whitespace-nowrap">
           <span className="w-2 h-2 rounded-full bg-[#DC2626]" />
           Conflict
         </span>
