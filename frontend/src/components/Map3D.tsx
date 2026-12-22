@@ -1,14 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import DeckGL from '@deck.gl/react';
+import DeckGL, { type DeckGLRef } from '@deck.gl/react';
 import {
   COORDINATE_SYSTEM,
+  type Layer,
   LinearInterpolator,
   OrbitView,
   type OrbitViewState,
 } from '@deck.gl/core';
-import { ArcLayer, ColumnLayer, PathLayer, ScatterplotLayer } from '@deck.gl/layers';
-import { GoogleMapsOverlay } from '@deck.gl/google-maps';
-import { importLibrary, setOptions } from '@googlemaps/js-api-loader';
+import {
+  ArcLayer,
+  ColumnLayer,
+  PathLayer,
+  PointCloudLayer,
+  ScatterplotLayer,
+  TextLayer,
+} from '@deck.gl/layers';
+import { MapLibreOverlay } from '@deck.gl/maplibre';
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
 import {
   AlertTriangle,
   Compass,
@@ -17,7 +26,6 @@ import {
   Layers,
   Mountain,
   RotateCw,
-  WifiOff,
 } from 'lucide-react';
 
 // ============================================================================
@@ -25,7 +33,35 @@ import {
 // ============================================================================
 const GRID_SIZE = 64;
 const CELL_METERS = 100;
-const OOTY_CENTER = { lat: 11.4102, lng: 76.695 };
+const MAX_SMOKE_PARTICLES = 400;
+
+export interface NilgiriZone {
+  id: 'ooty' | 'mudumalai' | 'coonoor';
+  label: string;
+  lat: number;
+  lng: number;
+}
+
+const NILGIRI_ZONES: Record<NilgiriZone['id'], NilgiriZone> = {
+  ooty: {
+    id: 'ooty',
+    label: 'Ooty / Doddabetta Ridge',
+    lat: 11.4008,
+    lng: 76.7358,
+  },
+  mudumalai: {
+    id: 'mudumalai',
+    label: 'Mudumalai Tiger Reserve',
+    lat: 11.5623,
+    lng: 76.5345,
+  },
+  coonoor: {
+    id: 'coonoor',
+    label: "Coonoor / Lamb's Rock",
+    lat: 11.353,
+    lng: 76.818,
+  },
+};
 
 const STATE_UNBURNED = 0;
 const STATE_BURNING = 1;
@@ -33,18 +69,20 @@ const STATE_BURNED = 2;
 const STATE_FIREBREAK = 3;
 const STATE_NONFLAMMABLE = 4;
 
-export type Map3DMode = 'offline' | 'google';
+export type Map3DMode = 'offline' | 'google' | 'satellite';
 type CameraPreset = 'iso' | 'top' | 'ridge';
 
 export interface Map3DLayerToggles {
   terrain: boolean;
   fire?: boolean;
+  smoke?: boolean;
   fuel: boolean;
   aiRisk: boolean;
   blackout: boolean;
   conflicts?: boolean;
   agents: boolean;
   wind?: boolean;
+  wui?: boolean;
 }
 
 export interface Map3DAgent {
@@ -57,6 +95,7 @@ export interface Map3DAgent {
   status: string;
   capacity?: number;
   maxCapacity?: number;
+  cooldown?: number;
 }
 
 export interface Map3DGridData {
@@ -78,18 +117,38 @@ export interface Map3DPlace {
   address?: string;
 }
 
+export interface WuiZoneStatus {
+  zone_id: string;
+  name: string;
+  x: number;
+  y: number;
+  population: number;
+  nearest_fire_m: number | null;
+  tti_min: number | null;
+  status: 'SAFE' | 'PREPARE' | 'EVACUATE' | string;
+  evac_target: [number, number];
+  evac_vector: [number, number];
+}
+
 export interface Map3DProps {
   grid: Map3DGridData;
   agents: Map3DAgent[];
   layers: Map3DLayerToggles;
   places?: Map3DPlace[];
+  wuiZones?: WuiZoneStatus[];
+  recommendedPathway?: [number, number][];
   selectedAgentId?: string | null;
   windDirDeg?: number;
   windSpeedMs?: number;
   mode?: Map3DMode;
   initialMode?: Map3DMode;
+  viewState?: OrbitViewState;
+  onViewStateChange?: (vs: OrbitViewState) => void;
+  drawMode?: boolean;
+  drawBudget?: number;
   onModeChange?: (mode: Map3DMode) => void;
   onCellClick?: (x: number, y: number) => void;
+  onCommitFirebreaks?: (cells: [number, number][]) => void;
 }
 
 interface CellDatum {
@@ -107,6 +166,47 @@ interface CellDatum {
   conflict: number;
 }
 
+interface SmokeParticle {
+  gx: number;
+  gy: number;
+  z: number;
+  baseZ: number;
+  life: number;
+  maxLife: number;
+}
+
+interface PreviewDatum {
+  x: number;
+  y: number;
+  pos: [number, number, number];
+}
+
+interface SmokePointDatum {
+  position: [number, number, number];
+  color: [number, number, number, number];
+}
+
+interface WindStreamDatum {
+  path: [[number, number, number], [number, number, number]];
+  alpha: number;
+}
+
+interface Agent3DDatum extends Map3DAgent {
+  pos3D: [number, number, number];
+  target3D: [number, number, number] | null;
+  isSelected: boolean;
+}
+
+interface Wui3DDatum extends WuiZoneStatus {
+  pos3D: [number, number, number];
+  exit3D: [number, number, number];
+  color: [number, number, number, number];
+}
+
+interface Poi3DDatum extends Map3DPlace {
+  pos: [number, number, number];
+}
+
 function gridToLocalXY(x: number, y: number): [number, number] {
   const half = (GRID_SIZE * CELL_METERS) / 2;
   return [
@@ -115,14 +215,33 @@ function gridToLocalXY(x: number, y: number): [number, number] {
   ];
 }
 
-function gridToLngLat(x: number, y: number): [number, number] {
-  const halfCells = GRID_SIZE / 2;
-  const dxMeters = (x + 0.5 - halfCells) * CELL_METERS;
-  const dyMeters = -(y + 0.5 - halfCells) * CELL_METERS;
-  const latOffset = dyMeters / 111320;
-  const lngOffset =
-    dxMeters / (111320 * Math.cos((OOTY_CENTER.lat * Math.PI) / 180));
-  return [OOTY_CENTER.lng + lngOffset, OOTY_CENTER.lat + latOffset];
+function gridToLngLat(
+  x: number,
+  y: number,
+  centerLat: number,
+  centerLng: number
+): [number, number] {
+  const lat = centerLat + ((32 - y) * CELL_METERS) / 111320;
+  const lng =
+    centerLng +
+    ((x - 32) * CELL_METERS) /
+      (111320 * Math.cos((centerLat * Math.PI) / 180));
+  return [lng, lat];
+}
+
+function lngLatToGrid(
+  lng: number,
+  lat: number,
+  centerLat: number,
+  centerLng: number
+): [number, number] {
+  const y = Math.round(32 - ((lat - centerLat) * 111320) / CELL_METERS);
+  const x = Math.round(
+    32 +
+      ((lng - centerLng) * 111320 * Math.cos((centerLat * Math.PI) / 180)) /
+        CELL_METERS
+  );
+  return [x, y];
 }
 
 const CAMERA_PRESETS: Record<CameraPreset, OrbitViewState> = {
@@ -148,7 +267,6 @@ const CAMERA_PRESETS: Record<CameraPreset, OrbitViewState> = {
 
 const ORBIT_TRANSITION = new LinearInterpolator(['target', 'rotationX', 'rotationOrbit', 'zoom']);
 
-// Pre-seeded wind particle grid for 3D streamline animation
 const WIND_SEEDS = Array.from({ length: 64 }, (_, i) => ({
   gx: ((i % 8) + 0.5) * 8,
   gy: (Math.floor(i / 8) + 0.5) * 8,
@@ -163,13 +281,20 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
   agents,
   layers,
   places = [],
+  wuiZones = [],
+  recommendedPathway = [],
   selectedAgentId = null,
   windDirDeg = 0,
   windSpeedMs = 0,
   mode: controlledMode,
   initialMode = 'offline',
+  viewState: controlledViewState,
+  onViewStateChange,
+  drawMode = false,
+  drawBudget = 25,
   onModeChange,
   onCellClick,
+  onCommitFirebreaks,
 }) => {
   const [internalMode, setInternalMode] = useState<Map3DMode>(initialMode);
   const mode = controlledMode ?? internalMode;
@@ -178,49 +303,37 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
     onModeChange?.(next);
   };
 
-  const [mapsError, setMapsError] = useState<string | null>(null);
+  const [mapError, setMapError] = useState<string | null>(null);
   const [animTime, setAnimTime] = useState<number>(0);
   const [autoOrbit, setAutoOrbit] = useState<boolean>(false);
   const [hoveredCell, setHoveredCell] = useState<CellDatum | null>(null);
-  const [viewState, setViewState] = useState<OrbitViewState>(CAMERA_PRESETS.iso);
+  const [internalViewState, setInternalViewState] = useState<OrbitViewState>(CAMERA_PRESETS.iso);
+  const viewState = controlledViewState ?? internalViewState;
+  const setViewState = useCallback(
+    (updater: OrbitViewState | ((prev: OrbitViewState) => OrbitViewState)) => {
+      const next =
+        typeof updater === 'function' ? updater(viewState) : updater;
+      setInternalViewState(next);
+      onViewStateChange?.(next);
+    },
+    [viewState, onViewStateChange]
+  );
+  const [zoneId, setZoneId] = useState<NilgiriZone['id']>('ooty');
+  const [drawPreview, setDrawPreview] = useState<[number, number][]>([]);
 
+  const activeZone = NILGIRI_ZONES[zoneId];
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const deckRef = useRef<DeckGLRef | null>(null);
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
-  const googleMapRef = useRef<unknown>(null);
-  const overlayRef = useRef<GoogleMapsOverlay | null>(null);
+  const mapLibreRef = useRef<maplibregl.Map | null>(null);
+  const overlayRef = useRef<MapLibreOverlay | null>(null);
 
-  const apiKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined)?.trim();
+  const particlesRef = useRef<SmokeParticle[]>([]);
+  const isDrawingRef = useRef<boolean>(false);
+  const drawSetRef = useRef<Map<string, [number, number]>>(new Map());
 
-  // 60fps animation clock for fire flicker, wind streamlines, conflict pulse, and auto-orbit
-  useEffect(() => {
-    let rafId: number;
-    let lastTs = performance.now();
-    const tick = (ts: number) => {
-      const dt = Math.min(0.1, (ts - lastTs) / 1000);
-      lastTs = ts;
-      setAnimTime(ts * 0.001);
-      if (autoOrbit && mode === 'offline') {
-        setViewState((prev) => ({
-          ...prev,
-          rotationOrbit: ((prev.rotationOrbit ?? -35) + dt * 9) % 360,
-          transitionDuration: 0,
-        }));
-      }
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [autoOrbit, mode]);
-
-  const applyPreset = useCallback((preset: CameraPreset) => {
-    setAutoOrbit(false);
-    setViewState({
-      ...CAMERA_PRESETS[preset],
-      transitionDuration: 700,
-      transitionInterpolator: ORBIT_TRANSITION,
-    });
-  }, []);
-
-  const { cellData, minElev } = useMemo(() => {
+  const { cellData, minElev, burningSources } = useMemo(() => {
     let minE = Infinity;
     for (let y = 0; y < GRID_SIZE; y++) {
       for (let x = 0; x < GRID_SIZE; x++) {
@@ -231,12 +344,22 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
     if (!Number.isFinite(minE)) minE = 1600;
 
     const list: CellDatum[] = [];
+    const burning: { x: number; y: number; elev: number }[] = [];
+
     for (let y = 0; y < GRID_SIZE; y++) {
       for (let x = 0; x < GRID_SIZE; x++) {
         const rawElev = grid.elevation?.[y]?.[x] ?? minE;
         const relElev = Math.max(4, (rawElev - minE) * 0.65);
+        const state = grid.cells?.[y]?.[x] ?? STATE_UNBURNED;
         const pos2D =
-          mode === 'offline' ? gridToLocalXY(x, y) : gridToLngLat(x, y);
+          mode === 'offline'
+            ? gridToLocalXY(x, y)
+            : gridToLngLat(x, y, activeZone.lat, activeZone.lng);
+
+        if (state === STATE_BURNING) {
+          burning.push({ x, y, elev: mode === 'offline' ? relElev : 0 });
+        }
+
         list.push({
           x,
           y,
@@ -244,7 +367,7 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
           rawElev,
           elev: relElev,
           fuel: grid.fuel?.[y]?.[x] ?? 0.5,
-          state: grid.cells?.[y]?.[x] ?? STATE_UNBURNED,
+          state,
           age: grid.burnAge?.[y]?.[x] ?? 1,
           risk30: grid.risk30?.[y]?.[x] ?? 0,
           risk60: grid.risk60?.[y]?.[x] ?? 0,
@@ -253,15 +376,166 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
         });
       }
     }
-    return { cellData: list, minElev: minE };
-  }, [grid, mode]);
+    return { cellData: list, minElev: minE, burningSources: burning };
+  }, [grid, mode, activeZone.lat, activeZone.lng]);
+
+  // 60fps animation clock + 3D Smoke Plume particle physics (capped at 400 particles)
+  useEffect(() => {
+    let rafId: number;
+    let lastTs = performance.now();
+
+    const tick = (ts: number) => {
+      const dt = Math.min(0.08, (ts - lastTs) / 1000);
+      lastTs = ts;
+
+      if (layers.smoke ?? true) {
+        const towardRad = (((windDirDeg + 180) % 360) * Math.PI) / 180;
+        const wx = Math.sin(towardRad);
+        const wy = -Math.cos(towardRad);
+        const advectCellsPerSec = Math.max(0.25, windSpeedMs * 0.08);
+
+        const nextParticles: SmokeParticle[] = [];
+        for (const p of particlesRef.current) {
+          const life = p.life + dt;
+          if (life < p.maxLife) {
+            p.life = life;
+            p.gx += wx * advectCellsPerSec * dt + (Math.random() - 0.5) * 0.15 * dt;
+            p.gy += wy * advectCellsPerSec * dt + (Math.random() - 0.5) * 0.15 * dt;
+            p.z = p.baseZ + 20 + (life / p.maxLife) * 430;
+            nextParticles.push(p);
+          }
+        }
+
+        if (burningSources.length > 0 && nextParticles.length < MAX_SMOKE_PARTICLES) {
+          const spawnCount = Math.min(
+            12,
+            MAX_SMOKE_PARTICLES - nextParticles.length
+          );
+          for (let i = 0; i < spawnCount; i++) {
+            const src =
+              burningSources[Math.floor(Math.random() * burningSources.length)];
+            nextParticles.push({
+              gx: src.x + (Math.random() - 0.5) * 0.5,
+              gy: src.y + (Math.random() - 0.5) * 0.5,
+              baseZ: src.elev,
+              z: src.elev + 20,
+              life: 0,
+              maxLife: 2.2 + Math.random() * 1.8,
+            });
+          }
+        }
+        particlesRef.current = nextParticles;
+      } else {
+        particlesRef.current = [];
+      }
+
+      setAnimTime(ts * 0.001);
+      if (autoOrbit && mode === 'offline' && !drawMode) {
+        setViewState((prev) => ({
+          ...prev,
+          rotationOrbit: ((prev.rotationOrbit ?? -35) + dt * 9) % 360,
+          transitionDuration: 0,
+        }));
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [autoOrbit, mode, drawMode, layers.smoke, windDirDeg, windSpeedMs, burningSources]);
+
+  const applyPreset = useCallback((preset: CameraPreset) => {
+    setAutoOrbit(false);
+    setViewState({
+      ...CAMERA_PRESETS[preset],
+      transitionDuration: 700,
+      transitionInterpolator: ORBIT_TRANSITION,
+    });
+  }, []);
+
+  // Interactive 3D Firebreak Drawing Pointer Handlers
+  const pickGridCell = useCallback(
+    (clientX: number, clientY: number): [number, number] | null => {
+      if (!containerRef.current) return null;
+      const rect = containerRef.current.getBoundingClientRect();
+      const px = clientX - rect.left;
+      const py = clientY - rect.top;
+
+      if (mode === 'offline') {
+        const picked = deckRef.current?.pickObject({
+          x: px,
+          y: py,
+          layerIds: ['terrain-grid-3d'],
+        });
+        const obj = picked?.object as CellDatum | undefined;
+        if (obj) {
+          return [obj.x, obj.y];
+        }
+        return null;
+      } else if (mapLibreRef.current) {
+        const lngLat = mapLibreRef.current.unproject([px, py]);
+        const [gx, gy] = lngLatToGrid(
+          lngLat.lng,
+          lngLat.lat,
+          activeZone.lat,
+          activeZone.lng
+        );
+        if (gx >= 0 && gx < GRID_SIZE && gy >= 0 && gy < GRID_SIZE) {
+          return [gx, gy];
+        }
+      }
+      return null;
+    },
+    [mode, activeZone.lat, activeZone.lng]
+  );
+
+  const handlePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!drawMode) return;
+      isDrawingRef.current = true;
+      drawSetRef.current.clear();
+      const cell = pickGridCell(e.clientX, e.clientY);
+      if (cell) {
+        drawSetRef.current.set(`${cell[0]},${cell[1]}`, cell);
+        setDrawPreview(Array.from(drawSetRef.current.values()));
+      }
+    },
+    [drawMode, pickGridCell]
+  );
+
+  const handlePointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!drawMode || !isDrawingRef.current) return;
+      if (drawSetRef.current.size >= drawBudget) return;
+      const cell = pickGridCell(e.clientX, e.clientY);
+      if (cell) {
+        const key = `${cell[0]},${cell[1]}`;
+        if (!drawSetRef.current.has(key)) {
+          drawSetRef.current.set(key, cell);
+          setDrawPreview(Array.from(drawSetRef.current.values()));
+        }
+      }
+    },
+    [drawMode, drawBudget, pickGridCell]
+  );
+
+  const handlePointerUp = useCallback(() => {
+    if (!drawMode || !isDrawingRef.current) return;
+    isDrawingRef.current = false;
+    const cells = Array.from(drawSetRef.current.values());
+    drawSetRef.current.clear();
+    setDrawPreview([]);
+    if (cells.length > 0) {
+      onCommitFirebreaks?.(cells);
+    }
+  }, [drawMode, onCommitFirebreaks]);
 
   const deckLayers = useMemo(() => {
     const isOffline = mode === 'offline';
     const coordSys = isOffline
       ? COORDINATE_SYSTEM.CARTESIAN
       : COORDINATE_SYSTEM.LNGLAT;
-    const radiusMeters = isOffline ? 46 : 44;
+    const radiusMeters = 42;
 
     const burningCells = cellData.filter((c) => c.state === STATE_BURNING);
     const specialCells = cellData.filter(
@@ -277,36 +551,30 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
     const pulsePhase = animTime * 4.0;
     const pulseScale = 0.75 + 0.35 * Math.sin(pulsePhase);
 
-    const result: any[] = [];
+    const result: Layer[] = [];
 
-    // 1. Base 3D Terrain Grid
+    // 1. Base 3D Terrain Grid (Circular/oval cylinders in matte black)
     if (isOffline || layers.terrain) {
       result.push(
         new ColumnLayer<CellDatum>({
           id: 'terrain-grid-3d',
           data: cellData,
           coordinateSystem: coordSys,
-          diskResolution: 4,
-          angle: 45,
+          diskResolution: 24,
           radius: radiusMeters,
           extruded: true,
           pickable: true,
           getPosition: (d) => [d.position[0], d.position[1], 0],
           getElevation: (d) => (isOffline ? d.elev : 4),
           getFillColor: (d) => {
-            if (d.state === STATE_NONFLAMMABLE) return [20, 32, 43, 235];
-            const eNorm = Math.min(1, d.elev / 650);
-            const f = layers.fuel ? d.fuel : 0.25;
-            const r = Math.floor(18 + eNorm * 34 + f * 12);
-            const g = Math.floor(24 + eNorm * 30 + f * 52);
-            const b = Math.floor(32 + eNorm * 24);
-            return [r, g, b, isOffline ? 245 : 110];
+            if (d.state === STATE_NONFLAMMABLE) return [24, 24, 27, 235];
+            return isOffline ? [10, 10, 12, 230] : [10, 10, 12, 165];
           },
           onHover: (info) => {
             setHoveredCell((info.object as CellDatum | undefined) ?? null);
           },
           onClick: (info) => {
-            if (info.object && onCellClick) {
+            if (!drawMode && info.object && onCellClick) {
               onCellClick(info.object.x, info.object.y);
             }
           },
@@ -318,15 +586,14 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
       );
     }
 
-    // 2. Charred (#2A2E35) & Cyan Firebreak (#00E5FF) Cells
+    // Charred (#475569) & Green Firebreak (#22C55E) Cells
     if (specialCells.length > 0) {
       result.push(
         new ColumnLayer<CellDatum>({
           id: 'charred-firebreak-3d',
           data: specialCells,
           coordinateSystem: coordSys,
-          diskResolution: 4,
-          angle: 45,
+          diskResolution: 24,
           radius: radiusMeters * 0.96,
           extruded: true,
           pickable: true,
@@ -338,8 +605,34 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
           getElevation: (d) => (d.state === STATE_FIREBREAK ? 46 : 12),
           getFillColor: (d) =>
             d.state === STATE_FIREBREAK
-              ? [0, 229, 255, 235]
-              : [42, 46, 53, 235],
+              ? [34, 197, 94, 235]
+              : [71, 85, 105, 220],
+        })
+      );
+    }
+
+    // 2b. Live Firebreak Draw Preview
+    if (drawPreview.length > 0) {
+      const previewData: PreviewDatum[] = drawPreview.map(([x, y]) => {
+        const pos = isOffline
+          ? gridToLocalXY(x, y)
+          : gridToLngLat(x, y, activeZone.lat, activeZone.lng);
+        const relE = isOffline
+          ? Math.max(4, ((grid.elevation?.[y]?.[x] ?? minElev) - minElev) * 0.65)
+          : 0;
+        return { x, y, pos: [pos[0], pos[1], relE] };
+      });
+      result.push(
+        new ColumnLayer<PreviewDatum>({
+          id: 'firebreak-preview-3d',
+          data: previewData,
+          coordinateSystem: coordSys,
+          diskResolution: 24,
+          radius: radiusMeters * 0.95,
+          extruded: true,
+          getPosition: (d) => d.pos,
+          getElevation: 65,
+          getFillColor: [34, 197, 94, 190],
         })
       );
     }
@@ -351,8 +644,8 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
           id: 'fire-columns-outer-3d',
           data: burningCells,
           coordinateSystem: coordSys,
-          diskResolution: 6,
-          radius: radiusMeters * 0.88,
+          diskResolution: 24,
+          radius: radiusMeters * 0.9,
           extruded: true,
           pickable: true,
           getPosition: (d) => [
@@ -376,9 +669,10 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
           id: 'fire-columns-core-3d',
           data: burningCells,
           coordinateSystem: coordSys,
-          diskResolution: 6,
-          radius: radiusMeters * 0.44,
+          diskResolution: 24,
+          radius: radiusMeters * 0.45,
           extruded: true,
+          pickable: true,
           getPosition: (d) => [
             d.position[0],
             d.position[1],
@@ -394,15 +688,43 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
       );
     }
 
-    // 4. Translucent Violet 3D Risk Surface (#A855F7)
+    // 3b. 3D Smoke Plume & Heat Shimmer (PointCloudLayer, max 400 particles)
+    if ((layers.smoke ?? true) && particlesRef.current.length > 0) {
+      const smokePoints: SmokePointDatum[] = particlesRef.current.map((p) => {
+        const xy = isOffline
+          ? gridToLocalXY(p.gx, p.gy)
+          : gridToLngLat(p.gx, p.gy, activeZone.lat, activeZone.lng);
+        const relZ = p.z - p.baseZ;
+        const lifeFrac = Math.min(1, p.life / p.maxLife);
+        const alpha = Math.max(15, Math.round((1 - lifeFrac) * 190));
+        const color: [number, number, number, number] =
+          relZ < 80 ? [255, 168, 45, alpha] : [75, 85, 99, alpha];
+        return {
+          position: [xy[0], xy[1], p.z],
+          color,
+        };
+      });
+
+      result.push(
+        new PointCloudLayer<SmokePointDatum>({
+          id: 'smoke-plume-3d',
+          data: smokePoints,
+          coordinateSystem: coordSys,
+          pointSize: 5.5,
+          getPosition: (d) => d.position,
+          getColor: (d) => d.color,
+          getNormal: [0, 0, 1],
+        })
+      );
+    }
+
     if (layers.aiRisk && riskCells.length > 0) {
       result.push(
         new ColumnLayer<CellDatum>({
           id: 'ai-risk-surface-3d',
           data: riskCells,
           coordinateSystem: coordSys,
-          diskResolution: 4,
-          angle: 45,
+          diskResolution: 24,
           radius: radiusMeters * 0.92,
           extruded: true,
           getPosition: (d) => [
@@ -413,7 +735,7 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
           getElevation: (d) => Math.max(20, d.risk30 * 115 + d.risk60 * 60),
           getFillColor: (d) => {
             const intensity = Math.max(d.risk30, d.risk60 * 0.7);
-            return [168, 85, 247, Math.min(185, Math.round(intensity * 190))];
+            return [234, 179, 8, Math.min(185, Math.round(intensity * 190))];
           },
         })
       );
@@ -426,8 +748,7 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
           id: 'blackout-overlay-3d',
           data: blackoutCells,
           coordinateSystem: coordSys,
-          diskResolution: 4,
-          angle: 45,
+          diskResolution: 24,
           radius: radiusMeters * 0.95,
           extruded: true,
           getPosition: (d) => [
@@ -473,7 +794,7 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
       const wy = -Math.cos(towardRad);
       const flowSpeed = Math.max(0.18, windSpeedMs * 0.045);
 
-      const streamPaths = WIND_SEEDS.map((s) => {
+      const streamPaths: WindStreamDatum[] = WIND_SEEDS.map((s) => {
         const progress = (animTime * flowSpeed + s.phaseOffset) % 1;
         const travel = (progress - 0.5) * 10;
         const x0 = s.gx + wx * travel;
@@ -493,12 +814,12 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
       });
 
       result.push(
-        new PathLayer({
+        new PathLayer<WindStreamDatum>({
           id: 'wind-streamlines-3d',
           data: streamPaths,
           coordinateSystem: COORDINATE_SYSTEM.CARTESIAN,
-          getPath: (d: any) => d.path,
-          getColor: (d: any) => [148, 226, 255, d.alpha],
+          getPath: (d) => d.path,
+          getColor: (d) => [217, 119, 6, d.alpha],
           getWidth: 16,
           widthMinPixels: 1.5,
           updateTriggers: {
@@ -509,15 +830,16 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
       );
     }
 
-    // 7. 3D Firefighting Unit Markers + Selected Unit Beacon + A* Path Arcs
     if (layers.agents && agents.length > 0) {
-      const agentData = agents.map((ag) => {
+      const agentData: Agent3DDatum[] = agents.map((ag) => {
         const ax = Math.max(0, Math.min(GRID_SIZE - 1, Math.round(ag.x)));
         const ay = Math.max(0, Math.min(GRID_SIZE - 1, Math.round(ag.y)));
         const baseElev = isOffline
           ? Math.max(4, ((grid.elevation?.[ay]?.[ax] ?? minElev) - minElev) * 0.65)
           : 0;
-        const pos = isOffline ? gridToLocalXY(ag.x, ag.y) : gridToLngLat(ag.x, ag.y);
+        const pos = isOffline
+          ? gridToLocalXY(ag.x, ag.y)
+          : gridToLngLat(ag.x, ag.y, activeZone.lat, activeZone.lng);
 
         let targetPos: [number, number, number] | null = null;
         if (ag.target && ag.target.length >= 2) {
@@ -526,20 +848,22 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
           const tElev = isOffline
             ? Math.max(4, ((grid.elevation?.[ty]?.[tx] ?? minElev) - minElev) * 0.65)
             : 0;
-          const t2d = isOffline ? gridToLocalXY(tx, ty) : gridToLngLat(tx, ty);
+          const t2d = isOffline
+            ? gridToLocalXY(tx, ty)
+            : gridToLngLat(tx, ty, activeZone.lat, activeZone.lng);
           targetPos = [t2d[0], t2d[1], tElev + 30];
         }
 
         return {
           ...ag,
-          pos3D: [pos[0], pos[1], baseElev] as [number, number, number],
+          pos3D: [pos[0], pos[1], baseElev],
           target3D: targetPos,
           isSelected: ag.id === selectedAgentId,
         };
       });
 
       result.push(
-        new ColumnLayer({
+        new ColumnLayer<Agent3DDatum>({
           id: 'agent-pillars-3d',
           data: agentData,
           coordinateSystem: coordSys,
@@ -547,13 +871,13 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
           radius: 38,
           extruded: true,
           pickable: true,
-          getPosition: (d: any) => d.pos3D,
-          getElevation: (d: any) => (d.type === 'aerial' ? 250 : 160),
-          getFillColor: (d: any) => {
+          getPosition: (d) => d.pos3D,
+          getElevation: (d) => (d.type === 'aerial' ? 250 : 160),
+          getFillColor: (d) => {
             if (d.status === 'COOLDOWN') return [100, 116, 139, 230];
-            if (d.type === 'aerial') return [56, 189, 248, 250];
-            if (d.type === 'tanker') return [16, 185, 129, 250];
-            return [250, 204, 21, 250];
+            if (d.type === 'aerial') return [234, 179, 8, 250];
+            if (d.type === 'tanker') return [22, 163, 74, 250];
+            return [220, 38, 38, 250];
           },
         })
       );
@@ -561,15 +885,15 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
       const selectedAgents = agentData.filter((d) => d.isSelected);
       if (selectedAgents.length > 0) {
         result.push(
-          new ScatterplotLayer({
+          new ScatterplotLayer<Agent3DDatum>({
             id: 'agent-selected-beacon',
             data: selectedAgents,
             coordinateSystem: coordSys,
             stroked: true,
             filled: false,
-            getPosition: (d: any) => [d.pos3D[0], d.pos3D[1], d.pos3D[2] + 15],
+            getPosition: (d) => [d.pos3D[0], d.pos3D[1], d.pos3D[2] + 15],
             getRadius: 95 * pulseScale,
-            getLineColor: [0, 229, 255, 240],
+            getLineColor: [22, 163, 74, 240],
             lineWidthMinPixels: 2.5,
             updateTriggers: {
               getRadius: [pulseScale],
@@ -578,54 +902,162 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
         );
       }
 
-      const arcData = agentData.filter((d) => d.target3D !== null);
+      const arcData = agentData.filter(
+        (d): d is Agent3DDatum & { target3D: [number, number, number] } =>
+          d.target3D !== null
+      );
       if (arcData.length > 0) {
         result.push(
-          new ArcLayer({
+          new ArcLayer<Agent3DDatum & { target3D: [number, number, number] }>({
             id: 'agent-astar-arcs',
             data: arcData,
             coordinateSystem: coordSys,
-            getSourcePosition: (d: any) => [
+            getSourcePosition: (d) => [
               d.pos3D[0],
               d.pos3D[1],
               d.pos3D[2] + (d.type === 'aerial' ? 250 : 160),
             ],
-            getTargetPosition: (d: any) => d.target3D,
-            getSourceColor: (d: any) =>
-              d.isSelected ? [255, 255, 255, 255] : [0, 229, 255, 220],
-            getTargetColor: [255, 107, 0, 230],
-            getWidth: (d: any) => (d.isSelected ? 4.5 : 2.5),
+            getTargetPosition: (d) => d.target3D,
+            getSourceColor: (d) =>
+              d.isSelected ? [15, 23, 42, 255] : [22, 163, 74, 220],
+            getTargetColor: [220, 38, 38, 230],
+            getWidth: (d) => (d.isSelected ? 4.5 : 2.5),
             getHeight: 0.45,
           })
         );
       }
     }
 
-    // 8. SerpAPI Google Maps Tactical POIs
+    if ((layers.wui ?? true) && wuiZones.length > 0) {
+      const wuiData: Wui3DDatum[] = wuiZones.map((z) => {
+        const zElev = isOffline
+          ? Math.max(4, ((grid.elevation?.[z.y]?.[z.x] ?? minElev) - minElev) * 0.65)
+          : 0;
+        const pos2d = isOffline
+          ? gridToLocalXY(z.x, z.y)
+          : gridToLngLat(z.x, z.y, activeZone.lat, activeZone.lng);
+        const exit2d = isOffline
+          ? gridToLocalXY(z.evac_target[0], z.evac_target[1])
+          : gridToLngLat(z.evac_target[0], z.evac_target[1], activeZone.lat, activeZone.lng);
+
+        const color: [number, number, number, number] =
+          z.status === 'EVACUATE'
+            ? [255, 42, 42, 235]
+            : z.status === 'PREPARE'
+            ? [245, 158, 11, 230]
+            : [16, 185, 129, 210];
+
+        return {
+          ...z,
+          pos3D: [pos2d[0], pos2d[1], zElev],
+          exit3D: [exit2d[0], exit2d[1], zElev + 20],
+          color,
+        };
+      });
+
+      result.push(
+        new ScatterplotLayer<Wui3DDatum>({
+          id: 'wui-pulsing-rings',
+          data: wuiData,
+          coordinateSystem: coordSys,
+          stroked: true,
+          filled: true,
+          getPosition: (d) => [d.pos3D[0], d.pos3D[1], d.pos3D[2] + 18],
+          getRadius: (d) =>
+            (d.status === 'EVACUATE' ? 140 : 105) * pulseScale,
+          getFillColor: (d) => [d.color[0], d.color[1], d.color[2], 45],
+          getLineColor: (d) => d.color,
+          lineWidthMinPixels: 2.5,
+          updateTriggers: {
+            getRadius: [pulseScale],
+          },
+        }),
+        new PathLayer<Wui3DDatum>({
+          id: 'wui-evac-corridors',
+          data: wuiData,
+          coordinateSystem: coordSys,
+          getPath: (d) => [
+            [d.pos3D[0], d.pos3D[1], d.pos3D[2] + 25],
+            d.exit3D,
+          ],
+          getColor: (d) => d.color,
+          getWidth: 24,
+          widthMinPixels: 2,
+        }),
+        new TextLayer<Wui3DDatum>({
+          id: 'wui-zone-labels',
+          data: wuiData,
+          coordinateSystem: coordSys,
+          getPosition: (d) => [d.pos3D[0], d.pos3D[1], d.pos3D[2] + 95],
+          getPixelOffset: (_d, { index }) => [0, -12 - (index % 2) * 14],
+          getText: (d) => {
+            const shortName = d.name
+              .replace('Town ', '')
+              .replace(' Road', '')
+              .replace('Settlement ', '')
+              .replace(' Station', '');
+            return `${shortName} • ${d.tti_min !== null ? `${Math.round(d.tti_min)}m` : d.status}`;
+          },
+          fontFamily: 'Inter, system-ui, sans-serif',
+          fontWeight: 600,
+          getSize: 11,
+          getColor: [255, 255, 255, 245],
+          getBackgroundColor: [15, 23, 42, 210],
+          background: true,
+          backgroundPadding: [6, 3],
+        })
+      );
+    }
+
     if (places.length > 0) {
-      const poiData = places.map((p) => {
+      const poiData: Poi3DDatum[] = places.map((p) => {
         const dxMeters =
-          (p.lng - OOTY_CENTER.lng) *
+          (p.lng - activeZone.lng) *
           111320 *
-          Math.cos((OOTY_CENTER.lat * Math.PI) / 180);
-        const dyMeters = (p.lat - OOTY_CENTER.lat) * 111320;
-        const pos = isOffline ? [dxMeters, dyMeters, 180] : [p.lng, p.lat, 40];
+          Math.cos((activeZone.lat * Math.PI) / 180);
+        const dyMeters = (p.lat - activeZone.lat) * 111320;
+        const pos: [number, number, number] = isOffline
+          ? [dxMeters, dyMeters, 180]
+          : [p.lng, p.lat, 40];
         return { ...p, pos };
       });
 
       result.push(
-        new ScatterplotLayer({
+        new ScatterplotLayer<Poi3DDatum>({
           id: 'serpapi-poi-markers',
           data: poiData,
           coordinateSystem: coordSys,
           pickable: true,
           stroked: true,
           filled: true,
-          getPosition: (d: any) => d.pos,
+          getPosition: (d) => d.pos,
           getRadius: isOffline ? 65 : 55,
           getFillColor: [16, 185, 129, 195],
           getLineColor: [255, 255, 255, 235],
           lineWidthMinPixels: 2,
+        })
+      );
+    }
+
+    if (recommendedPathway.length >= 2) {
+      const pathCoords = recommendedPathway.map(([px, py]) => {
+        const z = isOffline
+          ? Math.max(4, ((grid.elevation?.[py]?.[px] ?? minElev) - minElev) * 0.65) + 45
+          : 45;
+        const p2d = isOffline
+          ? gridToLocalXY(px, py)
+          : gridToLngLat(px, py, activeZone.lat, activeZone.lng);
+        return [p2d[0], p2d[1], z] as [number, number, number];
+      });
+      result.push(
+        new PathLayer<{ path: [number, number, number][] }>({
+          id: 'rag-recommended-pathway-3d',
+          data: [{ path: pathCoords }],
+          coordinateSystem: coordSys,
+          getPath: (d) => d.path,
+          getColor: [22, 163, 74, 245],
+          getWidth: 36,
+          widthMinPixels: 4,
         })
       );
     }
@@ -635,6 +1067,8 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
     cellData,
     agents,
     places,
+    wuiZones,
+    recommendedPathway,
     layers,
     mode,
     minElev,
@@ -643,70 +1077,108 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
     windDirDeg,
     windSpeedMs,
     selectedAgentId,
+    drawMode,
+    drawPreview,
     onCellClick,
+    activeZone.lat,
+    activeZone.lng,
   ]);
 
+  // Initialize MapLibre GL + Esri World Imagery + MapLibreOverlay (Zero API Key)
   useEffect(() => {
-    if (mode !== 'google') {
-      if (overlayRef.current) {
-        overlayRef.current.setMap(null);
-        overlayRef.current = null;
+    if (mode === 'offline') {
+      if (overlayRef.current && mapLibreRef.current) {
+        mapLibreRef.current.removeControl(overlayRef.current);
       }
-      googleMapRef.current = null;
+      if (mapLibreRef.current) {
+        mapLibreRef.current.remove();
+        mapLibreRef.current = null;
+      }
+      overlayRef.current = null;
       return;
     }
 
-    if (!apiKey) {
-      setMapsError(
-        'Missing VITE_GOOGLE_MAPS_API_KEY in frontend/.env — switch to Offline 3D Terrain Mode.'
-      );
-      return;
-    }
+    if (!mapContainerRef.current) return;
+    setMapError(null);
 
-    let cancelled = false;
-    setMapsError(null);
+    const map = new maplibregl.Map({
+      container: mapContainerRef.current,
+      center: [activeZone.lng, activeZone.lat],
+      zoom: 13.5,
+      pitch: 55,
+      bearing: 30,
+      style: {
+        version: 8,
+        sources: {
+          'esri-world-imagery': {
+            type: 'raster',
+            tiles: [
+              'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+            ],
+            tileSize: 256,
+            maxzoom: 19,
+            attribution: 'Esri World Imagery',
+          },
+        },
+        layers: [
+          {
+            id: 'esri-world-imagery-layer',
+            type: 'raster',
+            source: 'esri-world-imagery',
+          },
+        ],
+      },
+    });
 
-    (async () => {
-      try {
-        setOptions({ key: apiKey, v: 'weekly' });
-        const mapsLib = (await importLibrary('maps')) as {
-          Map: new (el: HTMLElement, opts: Record<string, unknown>) => unknown;
-        };
-        if (cancelled || !mapContainerRef.current) return;
+    map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-right');
 
-        const map = new mapsLib.Map(mapContainerRef.current, {
-          center: OOTY_CENTER,
-          zoom: 13.5,
-          tilt: 50,
-          heading: 25,
-          mapId: 'DEMO_MAP_ID',
-          disableDefaultUI: false,
-          gestureHandling: 'greedy',
-        });
+    const overlay = new MapLibreOverlay({
+      interleaved: false,
+      layers: deckLayers,
+    });
+    map.addControl(overlay);
 
-        const overlay = new GoogleMapsOverlay({ layers: deckLayers });
-        overlay.setMap(map as any);
-
-        googleMapRef.current = map;
-        overlayRef.current = overlay;
-      } catch (err) {
-        if (!cancelled) {
-          setMapsError(
-            err instanceof Error
-              ? err.message
-              : 'Failed to load Google Maps 3D API.'
-          );
-        }
+    map.on('error', (ev: { error?: unknown }) => {
+      if (ev?.error) {
+        setMapError('Satellite tiles unavailable (offline or network blocked). Switch to Offline 3D Terrain.');
       }
-    })();
+    });
+
+    mapLibreRef.current = map;
+    overlayRef.current = overlay;
 
     return () => {
-      cancelled = true;
+      map.remove();
+      mapLibreRef.current = null;
+      overlayRef.current = null;
     };
-  }, [mode, apiKey]);
+  }, [mode]);
+
+  // Toggle MapLibre dragPan when drawMode changes
+  useEffect(() => {
+    if (mode !== 'offline' && mapLibreRef.current) {
+      if (drawMode) {
+        mapLibreRef.current.dragPan.disable();
+      } else {
+        mapLibreRef.current.dragPan.enable();
+      }
+    }
+  }, [mode, drawMode]);
 
   useEffect(() => {
-    if (mode === 'google' && overlayRef.current) {
+    if (mode !== 'offline' && mapLibreRef.current) {
+      mapLibreRef.current.flyTo({
+        center: [activeZone.lng, activeZone.lat],
+        zoom: 13.5,
+        pitch: 55,
+        bearing: 30,
+        essential: true,
+      });
+    }
+  }, [mode, activeZone.lat, activeZone.lng]);
+
+  useEffect(() => {
+    if (mode !== 'offline' && overlayRef.current) {
       overlayRef.current.setProps({ layers: deckLayers });
     }
   }, [mode, deckLayers]);
@@ -721,113 +1193,141 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
   );
 
   return (
-    <div className="relative w-full h-full bg-[#0B0D10] border border-[#242933] rounded overflow-hidden select-none">
-      {/* Top-Left Mode Switcher + Animated 3D Camera Presets */}
-      <div className="absolute top-3 left-3 z-20 flex flex-wrap items-center gap-1.5">
-        <div className="flex items-center gap-1 bg-[#14171D]/90 border border-[#242933] rounded p-1 shadow-xl backdrop-blur-md">
+    <div
+      ref={containerRef}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      className={`relative w-full h-full bg-[#0A0A0A] border border-slate-200 rounded-2xl overflow-hidden shadow-sm select-none ${
+        drawMode ? 'cursor-crosshair' : ''
+      }`}
+    >
+      {/* Top-Left Unified Frosted-White Map Header */}
+      <div className="absolute top-3 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
+        <div className="flex items-center gap-2 bg-white/90 backdrop-blur-md border border-slate-200 rounded-full px-3 py-1.5 shadow-sm pointer-events-auto whitespace-nowrap">
+          <select
+            value={zoneId}
+            onChange={(e) => setZoneId(e.target.value as NilgiriZone['id'])}
+            className="bg-transparent text-xs font-semibold text-slate-900 focus:outline-none cursor-pointer pr-1"
+            title="Select Nilgiri Forest Anchor Zone"
+          >
+            {Object.values(NILGIRI_ZONES).map((z) => (
+              <option key={z.id} value={z.id}>
+                {z.label}
+              </option>
+            ))}
+          </select>
+
+          <span className="text-slate-300">|</span>
+
           <button
             type="button"
             onClick={() => setMode('offline')}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-mono transition ${
+            className={`flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-colors whitespace-nowrap ${
               mode === 'offline'
-                ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                : 'text-slate-400 hover:text-slate-200'
+                ? 'bg-[#111827] text-white'
+                : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
             }`}
           >
-            <Mountain className="w-3.5 h-3.5" />
+            <Mountain className="w-3 h-3" strokeWidth={1.75} />
             OFFLINE 3D
           </button>
           <button
             type="button"
-            onClick={() => setMode('google')}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-mono transition ${
-              mode === 'google'
-                ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                : 'text-slate-400 hover:text-slate-200'
+            onClick={() => setMode('satellite')}
+            className={`flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-colors whitespace-nowrap ${
+              mode !== 'offline'
+                ? 'bg-[#111827] text-white'
+                : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
             }`}
           >
-            <Globe className="w-3.5 h-3.5" />
-            GOOGLE 3D
+            <Globe className="w-3 h-3" strokeWidth={1.75} />
+            SATELLITE 3D
           </button>
+
+          {mode === 'offline' && (
+            <>
+              <span className="text-slate-300 hidden sm:inline">|</span>
+              <div className="hidden sm:flex items-center gap-1">
+                {(['iso', 'top', 'ridge'] as const).map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => applyPreset(preset)}
+                    className="px-2 py-0.5 rounded-full text-[10px] font-medium uppercase text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors"
+                  >
+                    {preset}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setAutoOrbit((o) => !o)}
+                  className={`flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium uppercase transition-colors ${
+                    autoOrbit
+                      ? 'bg-[#111827] text-white'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                  title="Toggle 3D Auto-Orbit"
+                >
+                  <RotateCw className="w-3 h-3" strokeWidth={1.75} />
+                  ORBIT
+                </button>
+              </div>
+            </>
+          )}
         </div>
 
-        {mode === 'offline' && (
-          <div className="flex items-center gap-1 bg-[#14171D]/90 border border-[#242933] rounded p-1 shadow-xl backdrop-blur-md">
-            {(['iso', 'top', 'ridge'] as const).map((preset) => (
-              <button
-                key={preset}
-                type="button"
-                onClick={() => applyPreset(preset)}
-                className="px-2 py-1 rounded text-[10px] font-mono uppercase text-slate-300 hover:bg-[#242933] hover:text-cyan-300 transition"
-              >
-                {preset}
-              </button>
-            ))}
-            <button
-              type="button"
-              onClick={() => setAutoOrbit((o) => !o)}
-              className={`flex items-center gap-1 px-2 py-1 rounded text-[10px] font-mono uppercase transition ${
-                autoOrbit
-                  ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-              title="Toggle 3D Auto-Orbit"
-            >
-              <RotateCw className={`w-3 h-3 ${autoOrbit ? 'animate-spin' : ''}`} />
-              ORBIT
-            </button>
-          </div>
-        )}
+        <div className="flex items-center gap-2 bg-white/90 backdrop-blur-md border border-slate-200 rounded-full px-3 py-1.5 text-[11px] font-medium tabular-nums text-slate-700 shadow-sm pointer-events-auto whitespace-nowrap">
+          <Layers className="w-3.5 h-3.5 text-[#16A34A]" strokeWidth={1.75} />
+          <span>64×64×100m</span>
+          <span className="text-slate-300">|</span>
+          <Compass className="w-3.5 h-3.5 text-[#D97706]" strokeWidth={1.75} />
+          <span>
+            {Math.round(windDirDeg)}° @ {windSpeedMs.toFixed(1)} m/s
+          </span>
+        </div>
       </div>
 
-      {/* Top-Right Telemetry & Wind Badge */}
-      <div className="absolute top-3 right-3 z-20 flex items-center gap-2 bg-[#14171D]/90 border border-[#242933] rounded px-2.5 py-1.5 text-[11px] font-mono tabular-nums text-slate-300 shadow-xl backdrop-blur-md">
-        <Layers className="w-3.5 h-3.5 text-cyan-400" />
-        <span>64×64×100m</span>
-        <span className="text-slate-600">|</span>
-        <Compass className="w-3.5 h-3.5 text-amber-400" />
-        <span>
-          {Math.round(windDirDeg)}° @ {windSpeedMs.toFixed(1)} m/s
-        </span>
-      </div>
+      {drawMode && (
+        <div className="absolute top-14 left-3 z-20 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-300 text-[11px] font-medium text-emerald-700 shadow-sm">
+          Draw Firebreak Active • Drag on terrain
+        </div>
+      )}
 
       {/* 3D Viewport */}
       {mode === 'offline' ? (
         <DeckGL
+          ref={deckRef}
           views={offlineView}
           viewState={viewState}
           onViewStateChange={({ viewState: next }) => {
             setViewState(next as OrbitViewState);
           }}
-          controller={true}
+          controller={!drawMode}
           layers={deckLayers}
-          style={{ width: '100%', height: '100%', background: '#0B0D10' }}
+          style={{ width: '100%', height: '100%', background: '#0F172A' }}
         />
       ) : (
         <div className="relative w-full h-full">
           <div ref={mapContainerRef} className="w-full h-full" />
-          {mapsError && (
-            <div className="absolute inset-0 z-30 bg-[#0B0D10]/90 flex flex-col items-center justify-center p-6 text-center">
-              <div className="bg-[#14171D] border border-[#242933] rounded-lg p-5 max-w-md flex flex-col items-center gap-3 shadow-2xl">
-                <div className="w-10 h-10 rounded-full bg-amber-500/15 border border-amber-500/40 flex items-center justify-center">
-                  {apiKey ? (
-                    <AlertTriangle className="w-5 h-5 text-amber-400" />
-                  ) : (
-                    <WifiOff className="w-5 h-5 text-cyan-400" />
-                  )}
+          {mapError && (
+            <div className="absolute inset-0 z-30 bg-white/90 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center">
+              <div className="bg-white border border-slate-200 rounded-xl p-5 max-w-md flex flex-col items-center gap-3 shadow-sm">
+                <div className="w-10 h-10 rounded-full bg-amber-50 border border-amber-200 flex items-center justify-center">
+                  <AlertTriangle className="w-5 h-5 text-[#D97706]" strokeWidth={1.75} />
                 </div>
-                <div className="text-sm font-mono font-semibold text-white">
-                  Google Maps 3D Unavailable
+                <div className="text-sm font-semibold tracking-tight text-slate-900">
+                  Satellite Imagery Offline
                 </div>
-                <p className="text-xs font-mono text-slate-400 leading-relaxed">
-                  {mapsError}
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  {mapError}
                 </p>
                 <button
                   type="button"
                   onClick={() => setMode('offline')}
-                  className="px-3.5 py-1.5 rounded bg-cyan-500 hover:bg-cyan-400 text-[#0B0D10] text-xs font-mono font-semibold transition"
+                  className="px-4 py-1.5 rounded-full bg-[#111827] hover:bg-slate-800 text-white text-xs font-medium transition-colors"
                 >
-                  Switch to Offline 3D Terrain Mode
+                  Switch to Offline 3D Terrain
                 </button>
               </div>
             </div>
@@ -837,19 +1337,19 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
 
       {/* Floating 3D Cell Inspector HUD on Hover */}
       {hoveredCell && (
-        <div className="absolute bottom-12 left-3 z-20 bg-[#14171D]/92 border border-[#2D3542] rounded p-2.5 shadow-2xl w-[225px] pointer-events-none backdrop-blur-md">
-          <div className="flex items-center justify-between border-b border-[#242933] pb-1 mb-1.5">
-            <span className="text-[11px] font-mono font-bold text-white flex items-center gap-1">
-              <Crosshair className="w-3 h-3 text-cyan-400" />
+        <div className="absolute bottom-14 left-3 z-20 bg-white/95 backdrop-blur-md border border-slate-200 rounded-xl p-3 w-[225px] pointer-events-none shadow-sm text-slate-900">
+          <div className="flex items-center justify-between border-b border-slate-200 pb-1.5 mb-2">
+            <span className="text-[11px] font-semibold tracking-tight text-slate-900 flex items-center gap-1">
+              <Crosshair className="w-3 h-3 text-[#16A34A]" strokeWidth={1.75} />
               CELL ({hoveredCell.x}, {hoveredCell.y})
             </span>
             <span
-              className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
+              className={`text-[9px] px-2 py-0.5 rounded-full font-medium ${
                 hoveredCell.blackout === 1
-                  ? 'bg-slate-800 text-slate-300'
+                  ? 'bg-slate-100 text-slate-700'
                   : hoveredCell.conflict === 1
-                  ? 'bg-rose-500/20 text-rose-300'
-                  : 'bg-emerald-500/15 text-emerald-300'
+                  ? 'bg-red-50 text-red-700'
+                  : 'bg-emerald-50 text-emerald-700'
               }`}
             >
               {hoveredCell.blackout === 1
@@ -859,47 +1359,47 @@ export const Map3D: React.FC<Map3DProps> = React.memo(({
                 : 'NOMINAL'}
             </span>
           </div>
-          <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-[10px] font-mono tabular-nums">
+          <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-[10px] font-medium tabular-nums">
             <div className="flex justify-between">
               <span className="text-slate-500">ELEV</span>
-              <span className="text-slate-200">{Math.round(hoveredCell.rawElev)}m</span>
+              <span className="text-slate-900">{Math.round(hoveredCell.rawElev)}m</span>
             </div>
             <div className="flex justify-between">
               <span className="text-slate-500">FUEL</span>
-              <span className="text-emerald-300">{Math.round(hoveredCell.fuel * 100)}%</span>
+              <span className="text-[#16A34A]">{Math.round(hoveredCell.fuel * 100)}%</span>
             </div>
             <div className="flex justify-between">
               <span className="text-slate-500">P(30m)</span>
-              <span className="text-purple-300">{Math.round(hoveredCell.risk30 * 100)}%</span>
+              <span className="text-[#D97706]">{Math.round(hoveredCell.risk30 * 100)}%</span>
             </div>
             <div className="flex justify-between">
               <span className="text-slate-500">P(60m)</span>
-              <span className="text-purple-400">{Math.round(hoveredCell.risk60 * 100)}%</span>
+              <span className="text-[#DC2626]">{Math.round(hoveredCell.risk60 * 100)}%</span>
             </div>
           </div>
         </div>
       )}
 
-      {/* Bottom-Left Compact 3D Legend */}
-      <div className="absolute bottom-3 left-3 z-20 bg-[#14171D]/90 border border-[#242933] rounded px-2.5 py-1.5 flex items-center gap-3 text-[10px] font-mono text-slate-400 backdrop-blur-md">
-        <span className="flex items-center gap-1">
-          <span className="w-2 h-2 rounded-sm bg-[#FF6B00]" />
+      {/* Bottom-Left Compact Frosted-White Legend */}
+      <div className="absolute bottom-3 left-3 z-20 bg-white/90 backdrop-blur-md border border-slate-200 rounded-full px-4 py-1.5 flex items-center justify-center gap-4 whitespace-nowrap text-xs font-medium text-slate-700 shadow-sm">
+        <span className="flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-full bg-[#FF6B00]" />
           Fire
         </span>
-        <span className="flex items-center gap-1">
-          <span className="w-2 h-2 rounded-sm bg-[#2A2E35]" />
+        <span className="flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-full bg-[#475569]" />
           Charred
         </span>
-        <span className="flex items-center gap-1">
-          <span className="w-2 h-2 rounded-sm bg-[#00E5FF]" />
+        <span className="flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-full bg-[#22C55E]" />
           Firebreak
         </span>
-        <span className="flex items-center gap-1">
-          <span className="w-2 h-2 rounded-sm bg-[#A855F7]" />
+        <span className="flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-full bg-[#EAB308]" />
           30m/60m Risk
         </span>
-        <span className="flex items-center gap-1">
-          <span className="w-2 h-2 rounded-full bg-rose-500" />
+        <span className="flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-full bg-[#DC2626]" />
           Conflict
         </span>
       </div>

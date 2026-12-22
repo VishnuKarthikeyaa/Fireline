@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { OrbitViewState } from '@deck.gl/core';
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
   Columns,
+  Download,
   Droplets,
   Eye,
   EyeOff,
@@ -12,6 +14,7 @@ import {
   Layers,
   Mountain,
   Pause,
+  Pencil,
   Play,
   Radio,
   RotateCcw,
@@ -20,15 +23,18 @@ import {
   Square,
   Timer,
   Upload,
+  Video,
   Wind,
   X,
 } from 'lucide-react';
+import IntelligenceDock from './components/IntelligenceDock';
 import Map3D, {
   type Map3DAgent,
   type Map3DGridData,
   type Map3DLayerToggles,
   type Map3DMode,
   type Map3DPlace,
+  type WuiZoneStatus,
 } from './components/Map3D';
 
 // ============================================================================
@@ -75,6 +81,53 @@ interface HistoryPoint {
   tick: number;
   baseline: number;
   optimized: number;
+}
+
+interface ExplainInfo {
+  cell: [number, number];
+  elevation_m: number;
+  slope_deg: number;
+  fuel_density: number;
+  risk_30m: number;
+  risk_60m: number;
+}
+
+class Map3DErrorBoundary extends Component<
+  { children: ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error.message };
+  }
+
+  componentDidCatch(_error: Error, _info: ErrorInfo) {
+    // Boundary isolates WebGL errors to the 3D viewport
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="w-full h-full bg-[#F8FAFC] border border-[#E2E8F0] rounded flex flex-col items-center justify-center p-4 text-center gap-2">
+          <AlertTriangle className="w-5 h-5 text-amber-600" strokeWidth={1.75} />
+          <div className="text-xs text-slate-900">3D VIEWPORT RECOVERING</div>
+          <div className="text-[10px] text-slate-600 max-w-xs">{this.state.message}</div>
+          <button
+            type="button"
+            onClick={() => this.setState({ hasError: false, message: '' })}
+            className="px-3 py-1 rounded bg-[#FFFFFF] border border-[#E2E8F0] text-[11px] text-green-700 hover:border-green-600"
+          >
+            Reload 3D Viewport
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 // ============================================================================
@@ -291,12 +344,14 @@ export default function App() {
   const [layers, setLayers] = useState<Map3DLayerToggles>({
     terrain: true,
     fire: true,
+    smoke: true,
     fuel: true,
     aiRisk: true,
     wind: true,
     blackout: true,
     conflicts: true,
     agents: true,
+    wui: true,
   });
 
   const [terrain, setTerrain] = useState<TerrainPayload>(() => createMockSession('BLIND02').terrain);
@@ -304,6 +359,26 @@ export default function App() {
   const [optimized, setOptimized] = useState<SimBranchState>(() => createMockSession('BLIND02').optimized);
   const [blackoutMask, setBlackoutMask] = useState<number[][]>(() => createMockSession('BLIND02').blackoutMask);
   const [conflictMask, setConflictMask] = useState<number[][]>(() => createMockSession('BLIND02').conflictMask);
+  const [wuiZones, setWuiZones] = useState<WuiZoneStatus[]>([
+    { zone_id: 'WUI-OOTY', name: 'Ooty Town Fringe', x: 12, y: 48, population: 4200, nearest_fire_m: 2550, tti_min: 212.5, status: 'SAFE', evac_target: [2, 58], evac_vector: [-10, 10] },
+    { zone_id: 'WUI-DODDA', name: 'Doddabetta Road', x: 46, y: 18, population: 1350, nearest_fire_m: 1980, tti_min: 55.7, status: 'PREPARE', evac_target: [60, 10], evac_vector: [14, -8] },
+    { zone_id: 'WUI-TRIBAL', name: 'Tribal Settlement East', x: 52, y: 44, population: 680, nearest_fire_m: 2470, tti_min: 205.8, status: 'SAFE', evac_target: [62, 54], evac_vector: [10, 10] },
+    { zone_id: 'WUI-WATER', name: 'Waterworks Station', x: 22, y: 16, population: 420, nearest_fire_m: 1750, tti_min: 72.5, status: 'SAFE', evac_target: [8, 4], evac_vector: [-14, -12] },
+  ]);
+  const [drawMode, setDrawMode] = useState<boolean>(false);
+  const [drawBudget, setDrawBudget] = useState<number>(25);
+  const [isRecording, setIsRecording] = useState<boolean>(false);
+  const [explainInfo, setExplainInfo] = useState<ExplainInfo | null>(null);
+  const [recommendedPathway, setRecommendedPathway] = useState<[number, number][]>([]);
+  const [sharedViewState, setSharedViewState] = useState<OrbitViewState>({
+    target: [0, 0, 140],
+    rotationX: 48,
+    rotationOrbit: -35,
+    zoom: -3.2,
+  });
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<BlobPart[]>([]);
+  const localHistoryRef = useRef<Map<number, { baseline: SimBranchState; optimized: SimBranchState; wui: WuiZoneStatus[] }>>(new Map());
   const [packetsIngested, setPacketsIngested] = useState<number>(0);
   const [deltas, setDeltas] = useState<CompareDeltas>({
     burned_area_ha_delta: 0,
@@ -344,6 +419,14 @@ export default function App() {
         setWindDir(data.wind_dir_deg);
         setWindSpeed(data.wind_speed_ms);
         setTick(0);
+        setDrawBudget(25);
+        if (data.wui?.zones) setWuiZones(data.wui.zones);
+        localHistoryRef.current.clear();
+        localHistoryRef.current.set(0, {
+          baseline: data.baseline,
+          optimized: data.optimized,
+          wui: data.wui?.zones ?? [],
+        });
         setBlackoutMask(make2D(0));
         setConflictMask(make2D(0));
         setPacketsIngested(0);
@@ -467,6 +550,12 @@ export default function App() {
         setWindSpeed(data.wind_speed_ms);
         setBaseline(data.baseline);
         setOptimized(data.optimized);
+        if (data.wui?.zones) setWuiZones(data.wui.zones);
+        localHistoryRef.current.set(data.tick, {
+          baseline: data.baseline,
+          optimized: data.optimized,
+          wui: data.wui?.zones ?? wuiZones,
+        });
         setHistory((h) => [
           ...h,
           {
@@ -525,6 +614,9 @@ export default function App() {
           resource_used_delta: nextOpt.total_resource_used - nextBase.total_resource_used,
         });
       }
+    } catch {
+      setBackendOnline(false);
+      showToast('Backend disconnected — switched to Offline Fallback');
     } finally {
       steppingRef.current = false;
     }
@@ -552,6 +644,198 @@ export default function App() {
     setWindDir((w) => (w + 90) % 360);
     showToast('Wind Shift (+90°) queued for next tick — units re-routing');
   }, [showToast]);
+
+  // Interactive Manual Firebreak Commit
+  const handleCommitFirebreaks = useCallback(
+    async (cells: [number, number][]) => {
+      if (cells.length === 0) return;
+      const capped = cells.slice(0, drawBudget);
+      if (capped.length === 0) {
+        showToast('Manual firebreak budget exhausted (0/25)');
+        return;
+      }
+
+      if (backendOnline) {
+        try {
+          const res = await fetch(`${API_BASE}/api/firebreak/custom`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cells: capped, target_sim: 'optimized' }),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            setOptimized((prev) => {
+              const nextCells = prev.cells.map((r) => [...r]);
+              for (const [x, y] of data.applied_cells as [number, number][]) {
+                nextCells[y][x] = 3;
+              }
+              return { ...prev, cells: nextCells, contained_cells: prev.contained_cells + data.applied_count };
+            });
+            setDrawBudget((b) => Math.max(0, b - data.applied_count));
+            showToast(`Injected ${data.applied_count} firebreak cells`);
+            return;
+          }
+        } catch {
+          // fall through to local update
+        }
+      }
+
+      let applied = 0;
+      setOptimized((prev) => {
+        const nextCells = prev.cells.map((r) => [...r]);
+        for (const [x, y] of capped) {
+          if (nextCells[y]?.[x] === 0) {
+            nextCells[y][x] = 3;
+            applied++;
+          }
+        }
+        return { ...prev, cells: nextCells, contained_cells: prev.contained_cells + applied };
+      });
+      setDrawBudget((b) => Math.max(0, b - capped.length));
+      showToast(`Injected ${capped.length} manual firebreak cells`);
+    },
+    [backendOnline, drawBudget, showToast]
+  );
+
+  // Instantaneous Time-Scrubbing via GET /api/history/{tick}
+  const handleScrubTick = useCallback(
+    async (targetTick: number) => {
+      setIsPlaying(false);
+      setTick(targetTick);
+
+      if (backendOnline) {
+        try {
+          const res = await fetch(`${API_BASE}/api/history/${targetTick}`);
+          if (res.ok) {
+            const snap = await res.json();
+            setOptimized((prev) => ({
+              ...prev,
+              tick: snap.tick,
+              cells: snap.fire_grid,
+              agents: snap.agents,
+              burned_area_ha: snap.metrics.optimized_burned_ha,
+              contained_cells: snap.metrics.optimized_contained_cells,
+              active_fire_cells: snap.metrics.optimized_active_cells,
+            }));
+            if (snap.baseline_grid) {
+              setBaseline((prev) => ({
+                ...prev,
+                tick: snap.tick,
+                cells: snap.baseline_grid,
+                burned_area_ha: snap.metrics.baseline_burned_ha,
+                active_fire_cells: snap.metrics.baseline_active_cells,
+              }));
+            }
+            if (snap.wui_status?.zones) {
+              setWuiZones(snap.wui_status.zones);
+            }
+            return;
+          }
+        } catch {
+          // fallback to local history cache
+        }
+      }
+
+      const localSnap = localHistoryRef.current.get(targetTick);
+      if (localSnap) {
+        setBaseline(localSnap.baseline);
+        setOptimized(localSnap.optimized);
+        if (localSnap.wui.length > 0) setWuiZones(localSnap.wui);
+      }
+    },
+    [backendOnline]
+  );
+
+  // WebM Timelapse Recorder targeting the 3D WebGL canvas
+  const toggleRecording = useCallback(() => {
+    if (isRecording && mediaRecorderRef.current) {
+      mediaRecorderRef.current.stop();
+      setIsRecording(false);
+      return;
+    }
+
+    const canvas = document.querySelector('canvas') as HTMLCanvasElement | null;
+    if (!canvas || typeof canvas.captureStream !== 'function') {
+      showToast('WebGL canvas capture not supported in this browser');
+      return;
+    }
+
+    const stream = canvas.captureStream(30);
+    const mimeType = MediaRecorder.isTypeSupported('video/webm; codecs=vp9')
+      ? 'video/webm; codecs=vp9'
+      : 'video/webm';
+
+    recordedChunksRef.current = [];
+    const recorder = new MediaRecorder(stream, { mimeType });
+    recorder.ondataavailable = (e) => {
+      if (e.data.size > 0) recordedChunksRef.current.push(e.data);
+    };
+    recorder.onstop = () => {
+      const blob = new Blob(recordedChunksRef.current, { type: 'video/webm' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'fireline_timelapse.webm';
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast('Downloaded fireline_timelapse.webm');
+    };
+    recorder.start(250);
+    mediaRecorderRef.current = recorder;
+    setIsRecording(true);
+    showToast('Recording 3D WebM timelapse at 30fps...');
+  }, [isRecording, showToast]);
+
+  const handleCellExplain = useCallback(
+    async (x: number, y: number) => {
+      if (backendOnline) {
+        try {
+          const res = await fetch(`${API_BASE}/api/explain/${x}/${y}`);
+          if (res.ok) {
+            setExplainInfo(await res.json());
+            return;
+          }
+        } catch {
+          // fallback below
+        }
+      }
+      setExplainInfo({
+        cell: [x, y],
+        elevation_m: Math.round(terrain.elevation[y]?.[x] ?? 1600),
+        slope_deg: Number((terrain.slope[y]?.[x] ?? 10).toFixed(1)),
+        fuel_density: Number((terrain.fuel[y]?.[x] ?? 0.5).toFixed(2)),
+        risk_30m: Number((optimized.risk30[y]?.[x] ?? 0).toFixed(3)),
+        risk_60m: Number((optimized.risk60[y]?.[x] ?? 0).toFixed(3)),
+      });
+    },
+    [backendOnline, terrain, optimized.risk30, optimized.risk60]
+  );
+
+  const handleDownloadSitrep = useCallback(async () => {
+    let reportPayload: unknown = {
+      title: 'FIRELINE TWIN — Sitrep',
+      scenario,
+      tick,
+      deltas,
+      wui: wuiZones,
+    };
+    if (backendOnline) {
+      try {
+        const res = await fetch(`${API_BASE}/api/report`);
+        if (res.ok) reportPayload = await res.json();
+      } catch {
+        // use local summary
+      }
+    }
+    const blob = new Blob([JSON.stringify(reportPayload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `fireline_sitrep_${scenario}_T${tick}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('Downloaded Sitrep JSON');
+  }, [backendOnline, scenario, tick, deltas, wuiZones, showToast]);
 
   // Memoized 3D Grid Payloads (prevents unnecessary 3D layer rebuilds on UI changes)
   const baselineGrid: Map3DGridData = useMemo(
@@ -582,113 +866,110 @@ export default function App() {
 
   // SVG Burned Area Comparison Chart
   const chart = useMemo(() => {
-    const W = 264;
+    const W = 248;
     const H = 96;
-    const maxY = Math.max(20, ...history.map((d) => Math.max(d.baseline, d.optimized))) * 1.15;
+    const maxVal = Math.max(20, ...history.map((d) => Math.max(d.baseline, d.optimized)));
+    const maxY = Math.ceil(maxVal * 1.15);
     const maxX = Math.max(18, MAX_TICKS);
     const toX = (t: number) => (t / maxX) * W;
-    const toY = (v: number) => H - (v / maxY) * (H - 10) - 4;
+    const toY = (v: number) => H - (v / maxY) * (H - 12) - 4;
     const basePath = history
       .map((d, i) => `${i === 0 ? 'M' : 'L'}${toX(d.tick).toFixed(1)},${toY(d.baseline).toFixed(1)}`)
       .join(' ');
     const optPath = history
       .map((d, i) => `${i === 0 ? 'M' : 'L'}${toX(d.tick).toFixed(1)},${toY(d.optimized).toFixed(1)}`)
       .join(' ');
-    return { W, H, basePath, optPath };
+    return { W, H, maxY, midY: Math.round(maxY / 2), basePath, optPath };
   }, [history]);
 
   return (
-    <div className="h-screen w-screen overflow-hidden bg-[#0B0D10] text-slate-200 flex flex-col select-none">
+    <div className="h-screen w-screen overflow-hidden bg-[#F8FAFC] text-slate-900 flex flex-col select-none">
       {/* ================================================================== */}
       {/* 1. TOP HEADER BAR                                                  */}
       {/* ================================================================== */}
-      <header className="h-12 shrink-0 bg-[#14171D] border-b border-[#242933] px-3 flex items-center justify-between gap-3">
+      <header className="h-12 shrink-0 bg-white border-b border-slate-200 px-4 flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-2">
-            <div className="w-7 h-7 rounded bg-gradient-to-br from-[#FF6B00] to-[#FF2A2A] flex items-center justify-center shadow">
-              <Flame className="w-4 h-4 text-white" />
+            <div className="w-7 h-7 rounded-full bg-[#111827] flex items-center justify-center">
+              <Flame className="w-4 h-4 text-[#FF6B00]" strokeWidth={1.75} />
             </div>
-            <span className="font-bold tracking-wider text-sm text-white">
+            <span className="font-semibold tracking-tight text-sm text-slate-900">
               FIRELINE TWIN
             </span>
           </div>
 
           <span
-            className={`hidden xl:inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[10px] font-mono ${
+            className={`hidden xl:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-medium ${
               backendOnline
-                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                : 'bg-amber-50 border-amber-200 text-amber-700'
             }`}
           >
             <span
               className={`w-1.5 h-1.5 rounded-full ${
-                backendOnline ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
+                backendOnline ? 'bg-[#16A34A]' : 'bg-[#D97706]'
               }`}
             />
-            {backendOnline ? 'FASTAPI LIVE :8000' : 'MOCK FALLBACK MODE'}
+            {backendOnline ? 'FastAPI Live :8000' : 'Offline Mock'}
           </span>
         </div>
 
         <div className="flex items-center gap-2">
-          {/* Scenario Selector */}
           <select
             value={scenario}
             onChange={(e) => setScenario(e.target.value as ScenarioId)}
-            className="bg-[#0B0D10] border border-[#242933] text-xs font-mono text-slate-200 rounded px-2.5 py-1 focus:outline-none focus:border-cyan-400"
+            className="bg-white border border-slate-200 text-xs font-medium text-slate-900 rounded-full px-3 py-1.5 hover:bg-slate-50 focus:outline-none focus:border-slate-400"
           >
             <option value="CAL01">CAL01 (Calibration)</option>
             <option value="BLIND01">BLIND01 (Blackout)</option>
             <option value="BLIND02">BLIND02 (Wind Shift + Blackout)</option>
           </select>
 
-          {/* Online Google Maps 3D / Offline 3D Toggle */}
-          <div className="flex bg-[#0B0D10] p-0.5 rounded border border-[#242933]">
+          <div className="flex items-center gap-1">
             <button
               type="button"
               onClick={() => setMapMode('offline')}
-              className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] font-mono transition ${
+              className={`flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-medium transition-colors ${
                 mapMode === 'offline'
-                  ? 'bg-[#242933] text-cyan-300'
-                  : 'text-slate-400 hover:text-slate-200'
+                  ? 'bg-[#111827] text-white'
+                  : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
               }`}
             >
-              <Mountain className="w-3 h-3" />
+              <Mountain className="w-3.5 h-3.5" strokeWidth={1.75} />
               Offline 3D
             </button>
             <button
               type="button"
               onClick={() => setMapMode('google')}
-              className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] font-mono transition ${
-                mapMode === 'google'
-                  ? 'bg-[#242933] text-cyan-300'
-                  : 'text-slate-400 hover:text-slate-200'
+              className={`flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-medium transition-colors ${
+                mapMode !== 'offline'
+                  ? 'bg-[#111827] text-white'
+                  : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
               }`}
             >
-              <Globe className="w-3 h-3" />
-              Google 3D
+              <Globe className="w-3.5 h-3.5" strokeWidth={1.75} />
+              Live Satellite 3D
             </button>
           </div>
 
-          {/* Causality Badge */}
-          <div className="hidden lg:flex items-center gap-2 px-2.5 py-1 rounded bg-[#0B0D10] border border-[#242933] text-[11px] font-mono tabular-nums text-cyan-300">
-            <Radio className="w-3.5 h-3.5 text-emerald-400" />
+          <div className="hidden lg:flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-slate-50 border border-slate-200 text-xs font-medium tabular-nums text-slate-700">
+            <Radio className="w-3.5 h-3.5 text-[#16A34A]" strokeWidth={1.75} />
             <span>Packets &lt;= Step {tick}</span>
             {packetsIngested > 0 && (
-              <span className="text-slate-400">({packetsIngested})</span>
+              <span className="text-slate-500">({packetsIngested})</span>
             )}
           </div>
 
-          {/* Split Compare Toggle */}
           <button
             type="button"
             onClick={() => setSplitCompare((s) => !s)}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11px] font-mono transition ${
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-colors ${
               splitCompare
-                ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
-                : 'bg-[#0B0D10] border-[#242933] text-slate-400 hover:text-slate-200'
+                ? 'bg-[#111827] text-white'
+                : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
             }`}
           >
-            {splitCompare ? <Columns className="w-3.5 h-3.5" /> : <Square className="w-3.5 h-3.5" />}
+            {splitCompare ? <Columns className="w-3.5 h-3.5" strokeWidth={1.75} /> : <Square className="w-3.5 h-3.5" strokeWidth={1.75} />}
             Split Compare
           </button>
         </div>
@@ -701,21 +982,22 @@ export default function App() {
         {/* ---------------------------------------------------------------- */}
         {/* 2. LEFT PANEL (250px)                                            */}
         {/* ---------------------------------------------------------------- */}
-        <aside className="w-[250px] shrink-0 bg-[#14171D] border-r border-[#242933] p-3 flex flex-col gap-3 overflow-y-auto">
-          {/* Layer Toggles */}
+        <aside className="w-[250px] shrink-0 bg-white border-r border-slate-200 p-3 flex flex-col gap-3 overflow-y-auto">
           <div>
-            <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 mb-2 flex items-center gap-1.5">
-              <Layers className="w-3.5 h-3.5 text-cyan-400" />
+            <div className="text-xs font-medium uppercase tracking-wider text-slate-600 mb-1.5 flex items-center gap-1.5">
+              <Layers className="w-3.5 h-3.5 text-[#16A34A]" strokeWidth={1.75} />
               3D Spatial Layers
             </div>
-            <div className="flex flex-col gap-1.5">
+            <div className="flex flex-col gap-0.5">
               {[
-                { key: 'terrain', label: 'Terrain Elevation', dot: 'bg-amber-500' },
+                { key: 'terrain', label: 'Terrain Elevation', dot: 'bg-[#D97706]' },
                 { key: 'fire', label: '3D Fire Columns', dot: 'bg-[#FF4500]' },
-                { key: 'aiRisk', label: '30m/60m AI Risk', dot: 'bg-purple-500' },
-                { key: 'wind', label: 'Wind Vectors', dot: 'bg-slate-300' },
-                { key: 'blackout', label: 'Blackout Mask', dot: 'bg-slate-600' },
-                { key: 'conflicts', label: 'Sensor Conflicts', dot: 'bg-rose-500' },
+                { key: 'smoke', label: '3D Smoke Plume', dot: 'bg-slate-400' },
+                { key: 'aiRisk', label: '30m/60m AI Risk', dot: 'bg-[#EAB308]' },
+                { key: 'wind', label: 'Wind Vectors', dot: 'bg-[#D97706]' },
+                { key: 'wui', label: 'WUI Evacuation', dot: 'bg-[#16A34A]' },
+                { key: 'blackout', label: 'Blackout Mask', dot: 'bg-slate-500' },
+                { key: 'conflicts', label: 'Sensor Conflicts', dot: 'bg-[#DC2626]' },
               ].map((item) => {
                 const k = item.key as keyof Map3DLayerToggles;
                 const active = Boolean(layers[k]);
@@ -724,18 +1006,20 @@ export default function App() {
                     key={item.key}
                     type="button"
                     onClick={() => setLayers((prev) => ({ ...prev, [k]: !prev[k] }))}
-                    className="flex items-center justify-between px-2.5 py-1.5 rounded bg-[#0B0D10] border border-[#242933] hover:border-slate-600 transition"
+                    className={`flex items-center justify-between py-1.5 px-2.5 rounded-lg border border-transparent hover:bg-slate-50 hover:border-slate-200 transition-colors ${
+                      active ? 'text-slate-900' : 'text-slate-400'
+                    }`}
                   >
                     <div className="flex items-center gap-2 min-w-0">
                       <span className={`w-2 h-2 rounded-full shrink-0 ${item.dot}`} />
-                      <span className="text-[11px] font-mono text-slate-300 truncate">
+                      <span className="text-xs font-medium truncate">
                         {item.label}
                       </span>
                     </div>
                     {active ? (
-                      <Eye className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                      <Eye className="w-3.5 h-3.5 text-slate-600 shrink-0" strokeWidth={1.75} />
                     ) : (
-                      <EyeOff className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                      <EyeOff className="w-3.5 h-3.5 text-slate-400 shrink-0" strokeWidth={1.75} />
                     )}
                   </button>
                 );
@@ -743,54 +1027,52 @@ export default function App() {
             </div>
           </div>
 
-          {/* Simulation Controls */}
-          <div className="pt-2 border-t border-[#242933]">
-            <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 mb-2 flex items-center gap-1.5">
-              <Wind className="w-3.5 h-3.5 text-cyan-400" />
+          <div className="pt-2.5 border-t border-slate-200">
+            <div className="text-xs font-medium uppercase tracking-wider text-slate-600 mb-2 flex items-center gap-1.5">
+              <Wind className="w-3.5 h-3.5 text-[#16A34A]" strokeWidth={1.75} />
               Simulation Controls
             </div>
-            <div className="bg-[#0B0D10] border border-[#242933] rounded p-2.5 flex flex-col gap-2.5">
+            <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-sm flex flex-col gap-2.5">
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => setIsPlaying((p) => !p)}
-                  className="flex-1 h-8 rounded bg-cyan-500 hover:bg-cyan-400 text-[#0B0D10] font-mono text-xs font-semibold flex items-center justify-center gap-1 transition"
+                  className="flex-1 h-8 rounded-full bg-[#111827] hover:bg-slate-800 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
                 >
-                  {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                  {isPlaying ? <Pause className="w-3.5 h-3.5 text-[#EAB308]" strokeWidth={1.75} /> : <Play className="w-3.5 h-3.5 text-[#22C55E]" strokeWidth={1.75} />}
                   {isPlaying ? 'PAUSE' : 'PLAY'}
                 </button>
                 <button
                   type="button"
                   onClick={() => void stepOnce()}
-                  className="px-2.5 h-8 rounded bg-[#14171D] hover:bg-[#1E242E] border border-[#242933] text-xs font-mono text-slate-200 flex items-center gap-1 transition"
+                  className="px-3 h-8 rounded-full bg-white hover:bg-slate-50 border border-slate-200 text-xs font-medium text-slate-700 flex items-center gap-1 transition-colors"
                   title="Step +10m"
                 >
-                  <SkipForward className="w-3.5 h-3.5" />
+                  <SkipForward className="w-3.5 h-3.5" strokeWidth={1.75} />
                   +10m
                 </button>
                 <button
                   type="button"
                   onClick={() => void initScenario(scenario)}
-                  className="w-8 h-8 rounded bg-[#14171D] hover:bg-[#1E242E] border border-[#242933] text-slate-300 flex items-center justify-center transition"
+                  className="w-8 h-8 rounded-full bg-white hover:bg-red-50 border border-slate-200 hover:border-red-300 text-slate-600 hover:text-red-600 flex items-center justify-center transition-colors"
                   title="Reset"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
+                  <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} />
                 </button>
               </div>
 
-              {/* Speed */}
-              <div className="flex items-center justify-between text-[11px] font-mono">
-                <span className="text-slate-400">Speed</span>
+              <div className="flex items-center justify-between text-xs font-medium">
+                <span className="text-slate-600">Speed</span>
                 <div className="flex gap-1">
                   {([1, 2, 4] as const).map((sp) => (
                     <button
                       key={sp}
                       type="button"
                       onClick={() => setSpeed(sp)}
-                      className={`px-2 py-0.5 rounded border text-[10px] transition ${
+                      className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-colors ${
                         speed === sp
-                          ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
-                          : 'bg-[#14171D] border-[#242933] text-slate-400'
+                          ? 'bg-[#111827] text-white'
+                          : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
                       }`}
                     >
                       {sp}x
@@ -799,50 +1081,78 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Animated Live Wind Compass Rose */}
-              <div className="flex items-center justify-between bg-[#14171D] border border-[#242933] rounded px-2.5 py-1.5">
+              <div className="flex items-center justify-between bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-2">
                 <div className="flex items-center gap-2">
-                  <div className="w-7 h-7 rounded-full border border-cyan-500/40 bg-[#0B0D10] flex items-center justify-center relative">
+                  <div className="w-7 h-7 rounded-full border border-amber-300 bg-white flex items-center justify-center relative">
                     <div
-                      className="w-0.5 h-3.5 bg-gradient-to-t from-slate-500 to-cyan-400 rounded-full transition-transform duration-500"
+                      className="w-0.5 h-3.5 bg-[#D97706] rounded-full transition-transform duration-500"
                       style={{ transform: `rotate(${(windDir + 180) % 360}deg)` }}
                     />
                   </div>
-                  <div className="text-[10px] font-mono tabular-nums">
-                    <div className="text-slate-400">WIND VECTOR</div>
-                    <div className="text-white font-semibold">
+                  <div className="text-[11px] tabular-nums">
+                    <div className="text-slate-500 font-medium">WIND VECTOR</div>
+                    <div className="text-slate-900 font-semibold">
                       {Math.round(windDir)}° • {windSpeed.toFixed(1)} m/s
                     </div>
                   </div>
                 </div>
               </div>
 
-              {/* Prominent Wind Shift Button */}
               <button
                 type="button"
                 onClick={handleInjectWindShift}
-                className="w-full py-2 px-2.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/50 text-amber-300 text-[11px] font-mono font-bold flex items-center justify-center gap-1.5 transition shadow"
+                className="w-full py-1.5 px-3 rounded-full bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-800 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
               >
-                <AlertTriangle className="w-3.5 h-3.5" />
+                <AlertTriangle className="w-3.5 h-3.5 text-[#D97706]" strokeWidth={1.75} />
                 Inject Wind Shift (+90°)
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setDrawMode((d) => !d)}
+                className={`w-full py-1.5 px-3 rounded-full text-xs font-medium flex items-center justify-between transition-colors ${
+                  drawMode
+                    ? 'bg-[#111827] text-white'
+                    : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <span className="flex items-center gap-1.5">
+                  <Pencil className={`w-3.5 h-3.5 ${drawMode ? 'text-[#22C55E]' : 'text-[#16A34A]'}`} strokeWidth={1.75} />
+                  Draw Firebreak
+                </span>
+                <span className={`tabular-nums text-[11px] px-1.5 py-0.5 rounded-full ${drawMode ? 'bg-amber-500/20 text-amber-300' : 'bg-amber-50 text-amber-700'}`}>
+                  {drawBudget}/25
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={toggleRecording}
+                className={`w-full py-1.5 px-3 rounded-full text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${
+                  isRecording
+                    ? 'bg-red-50 border border-red-300 text-red-700 animate-pulse'
+                    : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <Video className="w-3.5 h-3.5" strokeWidth={1.75} />
+                {isRecording ? 'Stop & Save .webm' : 'Record Timelapse (.webm)'}
               </button>
             </div>
           </div>
 
-          {/* Retrofit Dataset Uploader */}
-          <div className="mt-auto pt-2 border-t border-[#242933] flex flex-col gap-2">
-            <div className="bg-[#0B0D10] border border-[#242933] rounded px-2.5 py-1.5 text-[10px] font-mono flex items-center justify-between">
-              <span className="text-slate-400">SerpAPI Maps POIs</span>
-              <span className={placesSource === 'serpapi' ? 'text-emerald-400' : 'text-cyan-400'}>
+          <div className="mt-auto pt-2.5 border-t border-slate-200 flex flex-col gap-2">
+            <div className="bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-[11px] font-medium flex items-center justify-between">
+              <span className="text-slate-600">SerpAPI POIs</span>
+              <span className="text-[#16A34A] tabular-nums">
                 {places.length} ({placesSource})
               </span>
             </div>
             <button
               type="button"
               onClick={() => setRetrofitOpen(true)}
-              className="w-full py-2 px-2.5 rounded bg-[#0B0D10] hover:bg-[#1B2028] border border-[#242933] text-xs font-mono text-cyan-300 flex items-center justify-center gap-1.5 transition"
+              className="w-full py-1.5 px-3 rounded-full bg-white hover:bg-slate-50 border border-slate-200 text-xs font-medium text-slate-700 flex items-center justify-center gap-1.5 transition-colors"
             >
-              <Upload className="w-3.5 h-3.5" />
+              <Upload className="w-3.5 h-3.5 text-[#16A34A]" strokeWidth={1.75} />
               Retrofit Dataset Uploader
             </button>
           </div>
@@ -851,73 +1161,99 @@ export default function App() {
         {/* ---------------------------------------------------------------- */}
         {/* CENTER 3D VIEWPORT + BOTTOM TIMELINE SCRUBBER                    */}
         {/* ---------------------------------------------------------------- */}
-        <main className="flex-1 flex flex-col min-w-0 bg-[#0B0D10] relative">
-          <div className="flex-1 flex gap-2 p-2 min-h-0 relative">
+        <main className="flex-1 flex flex-col min-w-0 bg-[#F8FAFC] relative">
+          <div className="flex-1 flex gap-3 p-3 min-h-0 relative">
             {splitCompare ? (
               <>
                 <div className="flex-1 relative min-w-0">
-                  <div className="absolute bottom-3 right-3 z-20 px-2 py-1 rounded bg-[#14171D]/95 border border-rose-500/40 text-[10px] font-mono text-rose-300 tabular-nums">
+                  <div className="absolute bottom-3 right-3 z-20 px-3 py-1 rounded-full bg-white/90 backdrop-blur-md border border-red-200 text-[11px] font-semibold text-red-700 tabular-nums shadow-sm">
                     BASELINE (GREEDY): {baseline.burned_area_ha} ha
                   </div>
-                  <Map3D
-                    grid={baselineGrid}
-                    agents={baseline.agents}
-                    layers={layers}
-                    places={places}
-                    selectedAgentId={selectedAgentId}
-                    windDirDeg={windDir}
-                    windSpeedMs={windSpeed}
-                    mode={mapMode}
-                    onModeChange={setMapMode}
-                  />
+                  <Map3DErrorBoundary>
+                    <Map3D
+                      grid={baselineGrid}
+                      agents={baseline.agents}
+                      layers={layers}
+                      places={places}
+                      wuiZones={wuiZones}
+                      selectedAgentId={selectedAgentId}
+                      windDirDeg={windDir}
+                      windSpeedMs={windSpeed}
+                      mode={mapMode}
+                      viewState={sharedViewState}
+                      onViewStateChange={setSharedViewState}
+                      onModeChange={setMapMode}
+                      onCellClick={handleCellExplain}
+                    />
+                  </Map3DErrorBoundary>
                 </div>
                 <div className="flex-1 relative min-w-0">
-                  <div className="absolute bottom-3 right-3 z-20 px-2 py-1 rounded bg-[#14171D]/95 border border-cyan-500/40 text-[10px] font-mono text-cyan-300 tabular-nums">
+                  <div className="absolute bottom-3 right-3 z-20 px-3 py-1 rounded-full bg-white/90 backdrop-blur-md border border-emerald-200 text-[11px] font-semibold text-emerald-700 tabular-nums shadow-sm">
                     OPTIMIZED (LAP + FIREBREAKS): {optimized.burned_area_ha} ha
                   </div>
+                  <Map3DErrorBoundary>
+                    <Map3D
+                      grid={optimizedGrid}
+                      agents={optimized.agents}
+                      layers={layers}
+                      places={places}
+                      wuiZones={wuiZones}
+                      recommendedPathway={recommendedPathway}
+                      selectedAgentId={selectedAgentId}
+                      windDirDeg={windDir}
+                      windSpeedMs={windSpeed}
+                      mode={mapMode}
+                      viewState={sharedViewState}
+                      onViewStateChange={setSharedViewState}
+                      drawMode={drawMode}
+                      drawBudget={drawBudget}
+                      onModeChange={setMapMode}
+                      onCellClick={handleCellExplain}
+                      onCommitFirebreaks={handleCommitFirebreaks}
+                    />
+                  </Map3DErrorBoundary>
+                </div>
+              </>
+            ) : (
+              <div className="flex-1 relative min-w-0">
+                <Map3DErrorBoundary>
                   <Map3D
                     grid={optimizedGrid}
                     agents={optimized.agents}
                     layers={layers}
                     places={places}
+                    wuiZones={wuiZones}
+                    recommendedPathway={recommendedPathway}
                     selectedAgentId={selectedAgentId}
                     windDirDeg={windDir}
                     windSpeedMs={windSpeed}
                     mode={mapMode}
+                    viewState={sharedViewState}
+                    onViewStateChange={setSharedViewState}
+                    drawMode={drawMode}
+                    drawBudget={drawBudget}
                     onModeChange={setMapMode}
+                    onCellClick={handleCellExplain}
+                    onCommitFirebreaks={handleCommitFirebreaks}
                   />
-                </div>
-              </>
-            ) : (
-              <div className="flex-1 relative min-w-0">
-                <Map3D
-                  grid={optimizedGrid}
-                  agents={optimized.agents}
-                  layers={layers}
-                  places={places}
-                  selectedAgentId={selectedAgentId}
-                  windDirDeg={windDir}
-                  windSpeedMs={windSpeed}
-                  mode={mapMode}
-                  onModeChange={setMapMode}
-                />
+                </Map3DErrorBoundary>
               </div>
             )}
 
             {toast && (
-              <div className="absolute top-4 left-1/2 -translate-x-1/2 z-30 px-3 py-1.5 rounded bg-[#14171D] border border-cyan-500/40 text-xs font-mono text-cyan-300 shadow-xl">
+              <div className="absolute top-5 left-1/2 -translate-x-1/2 z-30 px-4 py-1.5 rounded-full bg-[#111827] text-xs font-medium text-white shadow-sm">
                 {toast}
               </div>
             )}
           </div>
 
-          {/* Bottom Timeline Scrubber with Clickable Checkpoint Markers */}
-          <div className="h-14 shrink-0 bg-[#14171D] border-t border-[#242933] px-4 flex items-center gap-4">
-            <div className="text-[11px] font-mono tabular-nums text-slate-300 shrink-0">
+          {/* Clean Evenly Spaced Timeline Footer */}
+          <div className="h-14 shrink-0 bg-white border-t border-slate-200 px-5 flex items-center gap-5">
+            <div className="text-xs font-semibold tabular-nums text-slate-900 shrink-0 w-24">
               T={String(tick).padStart(2, '0')} ({String(tick * 10).padStart(3, '0')}m)
             </div>
 
-            <div className="flex-1 relative flex flex-col justify-center">
+            <div className="flex-1 flex flex-col justify-center gap-1.5">
               <input
                 type="range"
                 min={0}
@@ -925,31 +1261,33 @@ export default function App() {
                 value={tick}
                 onChange={(e) => {
                   const val = Number(e.target.value);
-                  setTick(val);
+                  void handleScrubTick(val);
                   if (CHECKPOINTS.includes(val)) {
                     void inspectCheckpoint(val);
                   }
                 }}
-                className="w-full accent-cyan-400 h-1.5 bg-[#0B0D10] rounded-lg cursor-pointer"
+                className="w-full accent-[#D97706] h-1.5 bg-slate-200 rounded-full cursor-pointer"
               />
-              {/* Clickable Checkpoint Markers */}
-              <div className="relative h-4 mt-1">
-                {CHECKPOINTS.map((cp) => (
-                  <button
-                    key={cp}
-                    type="button"
-                    onClick={() => void inspectCheckpoint(cp)}
-                    style={{ left: `${(cp / MAX_TICKS) * 100}%` }}
-                    className={`absolute -translate-x-1/2 text-[9px] font-mono px-1.5 rounded border transition ${
-                      tick >= cp
-                        ? 'bg-amber-500/20 border-amber-400/60 text-amber-300'
-                        : 'bg-[#0B0D10] border-[#242933] text-slate-400 hover:text-cyan-300'
-                    }`}
-                    title={`Inspect causal blackout & 30m/60m forecast at T=${cp}`}
-                  >
-                    T={cp}
-                  </button>
-                ))}
+              <div className="flex items-center justify-between text-[10px] text-slate-500 font-medium tabular-nums">
+                <span>T=0</span>
+                <div className="flex items-center gap-2">
+                  {CHECKPOINTS.map((cp) => (
+                    <button
+                      key={cp}
+                      type="button"
+                      onClick={() => void inspectCheckpoint(cp)}
+                      className={`text-[10px] font-medium px-2.5 py-0.5 rounded-full transition-colors ${
+                        tick >= cp
+                          ? 'bg-[#111827] text-white'
+                          : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                      title={`Inspect causal blackout & 30m/60m forecast at T=${cp}`}
+                    >
+                      T-{cp}
+                    </button>
+                  ))}
+                </div>
+                <span>T={MAX_TICKS}</span>
               </div>
             </div>
           </div>
@@ -958,133 +1296,169 @@ export default function App() {
         {/* ---------------------------------------------------------------- */}
         {/* 3. RIGHT PANEL (300px)                                           */}
         {/* ---------------------------------------------------------------- */}
-        <aside className="w-[300px] shrink-0 bg-[#14171D] border-l border-[#242933] p-3 flex flex-col gap-3 overflow-y-auto">
-          {/* Live KPI Delta Cards */}
+        <aside className="w-[300px] shrink-0 bg-white border-l border-slate-200 p-3 flex flex-col gap-3 overflow-y-auto">
           <div>
-            <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 mb-2 flex items-center gap-1.5">
-              <Activity className="w-3.5 h-3.5 text-cyan-400" />
+            <div className="text-xs font-medium uppercase tracking-wider text-slate-600 mb-2 flex items-center gap-1.5">
+              <Activity className="w-3.5 h-3.5 text-[#16A34A]" strokeWidth={1.75} />
               KPI Deltas (Opt vs Base)
             </div>
             <div className="grid grid-cols-2 gap-2">
-              <div className="bg-[#0B0D10] border border-[#242933] rounded p-2">
-                <div className="text-[10px] font-mono text-slate-500">BURNED AREA</div>
-                <div className="text-base font-mono font-bold text-white tabular-nums">
+              <div className="bg-white border border-slate-200 rounded-xl p-2.5 shadow-sm">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-slate-500">BURNED AREA</div>
+                <div className="text-base font-semibold tracking-tight text-slate-900 tabular-nums mt-0.5">
                   {optimized.burned_area_ha} ha
                 </div>
-                <div className="text-[10px] font-mono text-emerald-400 tabular-nums">
+                <div className="text-[11px] font-medium text-[#16A34A] tabular-nums">
                   {deltas.burned_area_saved_pct >= 0
                     ? `↓ ${deltas.burned_area_saved_pct}% saved`
                     : `↑ ${Math.abs(deltas.burned_area_saved_pct)}%`}
                 </div>
               </div>
 
-              <div className="bg-[#0B0D10] border border-[#242933] rounded p-2">
-                <div className="text-[10px] font-mono text-slate-500">CONTAINMENT</div>
-                <div className="text-base font-mono font-bold text-cyan-300 tabular-nums">
+              <div className="bg-white border border-slate-200 rounded-xl p-2.5 shadow-sm">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-slate-500">CONTAINMENT</div>
+                <div className="text-base font-semibold tracking-tight text-[#16A34A] tabular-nums mt-0.5">
                   {optimized.containment_tick !== null
                     ? `${optimized.containment_tick * 10}m`
                     : 'ACTIVE'}
                 </div>
-                <div className="text-[10px] font-mono text-slate-400 tabular-nums">
+                <div className="text-[11px] font-medium text-slate-600 tabular-nums">
                   {deltas.containment_time_min_delta !== null
                     ? `Δ ${deltas.containment_time_min_delta}m`
                     : `${optimized.contained_cells} breaks`}
                 </div>
               </div>
 
-              <div className="bg-[#0B0D10] border border-[#242933] rounded p-2">
-                <div className="text-[10px] font-mono text-slate-500">TRAVEL DIST</div>
-                <div className="text-base font-mono font-bold text-slate-200 tabular-nums">
+              <div className="bg-white border border-slate-200 rounded-xl p-2.5 shadow-sm">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-slate-500">TRAVEL DIST</div>
+                <div className="text-base font-semibold tracking-tight text-slate-900 tabular-nums mt-0.5">
                   {optimized.total_distance_km.toFixed(1)} km
                 </div>
-                <div className="text-[10px] font-mono text-slate-400 tabular-nums">
+                <div className="text-[11px] font-medium text-slate-600 tabular-nums">
                   Δ {deltas.travel_distance_km_delta >= 0 ? '+' : ''}
                   {deltas.travel_distance_km_delta} km
                 </div>
               </div>
 
-              <div className="bg-[#0B0D10] border border-[#242933] rounded p-2">
-                <div className="text-[10px] font-mono text-slate-500">RESOURCE USE</div>
-                <div className="text-base font-mono font-bold text-amber-300 tabular-nums">
+              <div className="bg-white border border-slate-200 rounded-xl p-2.5 shadow-sm">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-slate-500">RESOURCE USE</div>
+                <div className="text-base font-semibold tracking-tight text-[#D97706] tabular-nums mt-0.5">
                   {optimized.total_resource_used}
                 </div>
-                <div className="text-[10px] font-mono text-slate-400 tabular-nums">
+                <div className="text-[11px] font-medium text-slate-600 tabular-nums">
                   Base: {baseline.total_resource_used}
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Compact SVG Line Chart: Baseline vs Optimized Burned Area */}
-          <div className="bg-[#0B0D10] border border-[#242933] rounded p-2.5">
-            <div className="flex items-center justify-between mb-1.5 text-[10px] font-mono">
-              <span className="text-slate-400">BURNED AREA (HA)</span>
-              <div className="flex gap-2">
-                <span className="text-rose-400">--- Base</span>
-                <span className="text-cyan-400">— Opt</span>
+          <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-sm">
+            <div className="flex items-center justify-between mb-2 text-xs font-medium">
+              <span className="text-slate-600 uppercase tracking-wider">Burned Area (ha)</span>
+              <div className="flex gap-2.5 text-[11px]">
+                <span className="text-[#DC2626] font-medium">--- Base</span>
+                <span className="text-[#16A34A] font-semibold">— Opt</span>
               </div>
             </div>
-            <svg viewBox={`0 0 ${chart.W} ${chart.H}`} className="w-full h-24 overflow-visible">
-              <line x1="0" y1="24" x2={chart.W} y2="24" stroke="#242933" strokeDasharray="2,2" />
-              <line x1="0" y1="56" x2={chart.W} y2="56" stroke="#242933" strokeDasharray="2,2" />
-              <line x1="0" y1="88" x2={chart.W} y2="88" stroke="#242933" />
-              <path d={chart.basePath} fill="none" stroke="#F43F5E" strokeWidth="1.5" strokeDasharray="4,3" />
-              <path d={chart.optPath} fill="none" stroke="#00E5FF" strokeWidth="2" />
-            </svg>
+            <div className="flex items-center gap-1.5">
+              <div className="flex flex-col justify-between h-24 text-[9px] text-slate-400 tabular-nums py-0.5">
+                <span>{chart.maxY}</span>
+                <span>{chart.midY}</span>
+                <span>0</span>
+              </div>
+              <svg viewBox={`0 0 ${chart.W} ${chart.H}`} className="flex-1 h-24 overflow-visible">
+                <line x1="0" y1="8" x2={chart.W} y2="8" stroke="#E2E8F0" strokeDasharray="3,3" />
+                <line x1="0" y1="48" x2={chart.W} y2="48" stroke="#E2E8F0" strokeDasharray="3,3" />
+                <line x1="0" y1="88" x2={chart.W} y2="88" stroke="#E2E8F0" />
+                <path d={chart.basePath} fill="none" stroke="#DC2626" strokeWidth="1.75" strokeDasharray="4,3" />
+                <path d={chart.optPath} fill="none" stroke="#16A34A" strokeWidth="2.25" />
+              </svg>
+            </div>
           </div>
 
-          {/* Interactive Fleet Roster */}
+          <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-sm">
+            <div className="text-xs font-medium uppercase tracking-wider text-slate-600 mb-2 flex items-center justify-between">
+              <span>WUI Evacuation</span>
+              <span className="text-[10px] text-slate-400">TTI (min)</span>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              {wuiZones.map((z) => (
+                <div
+                  key={z.zone_id}
+                  className="flex items-center justify-between text-xs py-1 border-b border-slate-100 last:border-0"
+                >
+                  <span className="text-slate-700 font-medium truncate pr-2">{z.name}</span>
+                  <div className="flex items-center gap-1.5 shrink-0 tabular-nums">
+                    <span className="text-slate-500 text-[11px]">
+                      {z.tti_min !== null ? `${z.tti_min}m` : '--'}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                        z.status === 'EVACUATE'
+                          ? 'bg-red-50 text-red-700 animate-pulse'
+                          : z.status === 'PREPARE'
+                          ? 'bg-amber-50 text-amber-700'
+                          : 'bg-emerald-50 text-emerald-700'
+                      }`}
+                    >
+                      {z.status}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
           <div className="flex-1 flex flex-col min-h-0">
-            <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 mb-2 flex items-center justify-between">
+            <div className="text-xs font-medium uppercase tracking-wider text-slate-600 mb-2 flex items-center justify-between">
               <span className="flex items-center gap-1.5">
-                <Shield className="w-3.5 h-3.5 text-cyan-400" />
+                <Shield className="w-3.5 h-3.5 text-[#16A34A]" strokeWidth={1.75} />
                 Fleet Roster
               </span>
-              <span className="tabular-nums">{optimized.agents.length} UNITS</span>
+              <span className="tabular-nums text-[11px] text-slate-500">{optimized.agents.length} units</span>
             </div>
             <div className="flex flex-col gap-1.5 overflow-y-auto pr-0.5">
-              {optimized.agents.map((ag: any) => {
+              {optimized.agents.map((ag: Map3DAgent) => {
                 const isSel = selectedAgentId === ag.id;
                 const cap = ag.capacity ?? 0;
                 const maxCap = ag.maxCapacity ?? 10;
                 const pct = maxCap > 0 ? Math.round((cap / maxCap) * 100) : 0;
+                const cooldown = ag.cooldown ?? 0;
                 return (
                   <button
                     key={ag.id}
                     type="button"
                     onClick={() => setSelectedAgentId(isSel ? null : ag.id)}
-                    className={`w-full text-left p-2 rounded border transition ${
+                    className={`w-full text-left p-2.5 rounded-xl bg-white border transition-all shadow-sm ${
                       isSel
-                        ? 'bg-cyan-500/10 border-cyan-400'
-                        : 'bg-[#0B0D10] border-[#242933] hover:border-slate-600'
+                        ? 'border-[#111827] ring-1 ring-[#111827]'
+                        : 'border-slate-200 hover:bg-slate-50'
                     }`}
                   >
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="text-[11px] font-mono font-semibold text-white">
-                        {ag.id} <span className="text-slate-500">({ag.type})</span>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <span className="text-xs font-semibold text-slate-900">
+                        {ag.id} <span className="text-slate-500 font-normal">({ag.type})</span>
                       </span>
                       <span
-                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
-                          ag.status === 'FIREBREAK'
-                            ? 'bg-cyan-500/20 text-cyan-300'
-                            : ag.status === 'SUPPRESSING'
-                            ? 'bg-emerald-500/20 text-emerald-300'
+                        className={`text-[10px] font-medium px-2 py-0.5 rounded-full ${
+                          ag.status === 'FIREBREAK' || ag.status === 'SUPPRESSING'
+                            ? 'bg-emerald-50 text-emerald-700'
                             : ag.status === 'COOLDOWN'
-                            ? 'bg-slate-700 text-slate-300'
-                            : 'bg-amber-500/20 text-amber-300'
+                            ? 'bg-slate-100 text-slate-600'
+                            : 'bg-amber-50 text-amber-700'
                         }`}
                       >
                         {ag.status}
                       </span>
                     </div>
                     <div className="flex items-center gap-2">
-                      <Droplets className="w-3 h-3 text-cyan-400 shrink-0" />
-                      <div className="flex-1 h-1.5 bg-[#1B2028] rounded-full overflow-hidden">
-                        <div className="h-full bg-cyan-400 transition-all" style={{ width: `${pct}%` }} />
+                      <Droplets className="w-3 h-3 text-[#16A34A] shrink-0" strokeWidth={1.75} />
+                      <div className="flex-1 h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                        <div className="h-full bg-[#16A34A] transition-all" style={{ width: `${pct}%` }} />
                       </div>
-                      <span className="text-[9px] font-mono text-slate-400 tabular-nums flex items-center gap-1">
-                        <Timer className="w-2.5 h-2.5" />
-                        {ag.cooldown > 0 ? `CD ${ag.cooldown}` : `${cap}/${maxCap}`}
+                      <span className="text-[10px] font-medium text-slate-600 tabular-nums flex items-center gap-1">
+                        <Timer className="w-2.5 h-2.5" strokeWidth={1.75} />
+                        {cooldown > 0 ? `CD ${cooldown}` : `${cap}/${maxCap}`}
                       </span>
                     </div>
                   </button>
@@ -1092,6 +1466,37 @@ export default function App() {
               })}
             </div>
           </div>
+
+          {explainInfo && (
+            <div className="bg-white border border-slate-200 rounded-xl p-2.5 shadow-sm text-xs tabular-nums">
+              <div className="text-[#16A34A] font-semibold mb-1">
+                XAI Cell ({explainInfo.cell[0]}, {explainInfo.cell[1]})
+              </div>
+              <div className="grid grid-cols-2 gap-x-2 text-slate-700 text-[11px]">
+                <span>Elev: {explainInfo.elevation_m}m</span>
+                <span>Slope: {explainInfo.slope_deg}°</span>
+                <span>Fuel: {Math.round(explainInfo.fuel_density * 100)}%</span>
+                <span>P30: {Math.round(explainInfo.risk_30m * 100)}%</span>
+              </div>
+            </div>
+          )}
+
+          <IntelligenceDock
+            apiBase={API_BASE}
+            backendOnline={backendOnline}
+            selectedUnitId={selectedAgentId}
+            onPathwayRecommended={setRecommendedPathway}
+            onNotify={showToast}
+          />
+
+          <button
+            type="button"
+            onClick={() => void handleDownloadSitrep()}
+            className="w-full py-2 rounded-full bg-white hover:bg-slate-50 border border-slate-200 text-xs font-medium text-slate-700 flex items-center justify-center gap-1.5 transition-colors shrink-0 shadow-sm"
+          >
+            <Download className="w-3.5 h-3.5 text-[#16A34A]" strokeWidth={1.75} />
+            SITREP EXPORT
+          </button>
         </aside>
       </div>
 
@@ -1099,26 +1504,26 @@ export default function App() {
       {/* RETROFIT DATASET UPLOADER MODAL                                    */}
       {/* ================================================================== */}
       {retrofitOpen && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-[#14171D] border border-[#242933] rounded-lg w-full max-w-lg shadow-2xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-[#242933] flex items-center justify-between">
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-lg overflow-hidden shadow-lg text-slate-900">
+            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <Upload className="w-4 h-4 text-cyan-400" />
-                <span className="text-sm font-mono font-semibold text-white">
+                <Upload className="w-4 h-4 text-[#16A34A]" strokeWidth={1.75} />
+                <span className="text-sm font-semibold tracking-tight text-slate-900">
                   Retrofit Dataset Uploader & Hygiene Audit
                 </span>
               </div>
               <button
                 type="button"
                 onClick={() => setRetrofitOpen(false)}
-                className="text-slate-400 hover:text-white"
+                className="w-7 h-7 rounded-full bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 flex items-center justify-center transition-colors"
               >
-                <X className="w-4 h-4" />
+                <X className="w-4 h-4" strokeWidth={1.75} />
               </button>
             </div>
 
             <div className="p-4 flex flex-col gap-3">
-              <label className="border border-dashed border-[#2D3542] bg-[#0B0D10] rounded-lg p-4 text-center cursor-pointer hover:border-cyan-500/50 transition">
+              <label className="border border-dashed border-slate-300 bg-slate-50 rounded-xl p-4 text-center cursor-pointer hover:border-[#16A34A] transition">
                 <input
                   type="file"
                   accept=".csv,.tif,.geojson,.nc"
@@ -1128,36 +1533,36 @@ export default function App() {
                     if (f) setUploadedFile(f.name);
                   }}
                 />
-                <div className="text-xs font-mono text-slate-300">
+                <div className="text-xs text-slate-600">
                   Click to select CSV / GeoTIFF / NetCDF dataset
                 </div>
-                <div className="text-[11px] font-mono text-cyan-400 mt-1">{uploadedFile}</div>
+                <div className="text-xs font-medium text-[#16A34A] mt-1">{uploadedFile}</div>
               </label>
 
-              <div className="bg-[#0B0D10] border border-[#242933] rounded p-3 font-mono text-[11px] flex flex-col gap-1.5">
-                <div className="text-cyan-400 font-semibold flex items-center gap-1.5 mb-1">
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs flex flex-col gap-1.5">
+                <div className="text-[#16A34A] font-semibold flex items-center gap-1.5 mb-1">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-[#16A34A]" strokeWidth={1.75} />
                   BACKEND ADAPTER AUDIT LOG
                 </div>
-                <div className="flex justify-between text-slate-300">
+                <div className="flex justify-between text-slate-700">
                   <span>1. Duplicate cell_id Rows</span>
-                  <span className="text-amber-300">90 deduplicated</span>
+                  <span className="text-[#D97706] tabular-nums">90 deduplicated</span>
                 </div>
-                <div className="flex justify-between text-slate-300">
+                <div className="flex justify-between text-slate-700">
                   <span>2. Missing / -999.0 Sentinels</span>
-                  <span className="text-cyan-300">Imputed via 2D EDT</span>
+                  <span className="text-[#16A34A]">Imputed via 2D EDT</span>
                 </div>
-                <div className="flex justify-between text-slate-300">
+                <div className="flex justify-between text-slate-700">
                   <span>3. Unit Normalization</span>
-                  <span className="text-emerald-400">ft→m, km/h→m/s, pct→[0,1]</span>
+                  <span className="text-[#16A34A]">ft→m, km/h→m/s, pct→[0,1]</span>
                 </div>
-                <div className="flex justify-between text-slate-300">
+                <div className="flex justify-between text-slate-700">
                   <span>4. Corrupt Weather Filter</span>
-                  <span className="text-rose-300">Out-of-range (&gt;360°) dropped</span>
+                  <span className="text-[#DC2626]">Out-of-range (&gt;360°) dropped</span>
                 </div>
-                <div className="flex justify-between text-slate-300 pt-1 border-t border-[#242933]">
+                <div className="flex justify-between text-slate-700 pt-1 border-t border-slate-200">
                   <span>5. Canonical Output Grid</span>
-                  <span className="text-white font-bold">64×64 @ 100m VALIDATED</span>
+                  <span className="text-slate-900 font-semibold tabular-nums">64×64 @ 100m VALIDATED</span>
                 </div>
               </div>
 
@@ -1165,7 +1570,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setRetrofitOpen(false)}
-                  className="px-3 py-1.5 rounded bg-[#0B0D10] border border-[#242933] text-xs font-mono text-slate-300"
+                  className="px-4 py-1.5 rounded-full bg-white border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 transition-colors"
                 >
                   Close
                 </button>
@@ -1176,7 +1581,7 @@ export default function App() {
                     void initScenario(scenario);
                     showToast(`Mounted ${uploadedFile} to Digital Twin`);
                   }}
-                  className="px-3.5 py-1.5 rounded bg-cyan-500 hover:bg-cyan-400 text-[#0B0D10] text-xs font-mono font-semibold"
+                  className="px-4 py-1.5 rounded-full bg-[#111827] hover:bg-slate-800 text-white text-xs font-semibold transition-colors"
                 >
                   Mount Dataset
                 </button>

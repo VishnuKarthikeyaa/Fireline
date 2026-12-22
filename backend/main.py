@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 import urllib.parse
 import urllib.request
 
@@ -23,7 +23,9 @@ from .adapter import (
 )
 from .agents import SimulationState, load_fleet_from_csv, step_simulation_pair
 from .blackout import reconstruct_and_forecast
-from .physics import compute_risk_fields
+from .physics import compute_risk_fields, wind_from_to_vector
+from .rag_agent import OfflineRagAgent
+from .tactical_ext import TacticalExtensionState, compute_wui_risk
 
 app = FastAPI(title="FIRELINE TWIN Backend", version="1.0.0")
 
@@ -57,6 +59,8 @@ class SessionContext:
 
 
 _SESSION: SessionContext | None = None
+_TACTICAL = TacticalExtensionState()
+_RAG_AGENT = OfflineRagAgent()
 
 
 class StepRequest(BaseModel):
@@ -94,7 +98,7 @@ def _init_session(scenario: str, seed: int) -> SessionContext:
         risk60=r60.copy(),
         agents=load_fleet_from_csv(),
     )
-    return SessionContext(
+    ctx = SessionContext(
         scenario=scenario,
         seed=seed,
         terrain=terrain,
@@ -104,6 +108,18 @@ def _init_session(scenario: str, seed: int) -> SessionContext:
         baseline=baseline,
         optimized=optimized,
     )
+    wx, wy = wind_from_to_vector(w_dir)
+    _TACTICAL.init_session(
+        terrain,
+        scenario,
+        w_dir,
+        w_spd,
+        baseline,
+        optimized,
+        wx * w_spd,
+        wy * w_spd,
+    )
+    return ctx
 
 
 @app.get("/api/init/{scenario}")
@@ -111,6 +127,7 @@ def api_init(scenario: str, seed: int = Query(default=202601)) -> dict[str, Any]
     """Initialize terrain and synchronized Baseline + Optimized grids for a scenario."""
     global _SESSION
     _SESSION = _init_session(scenario, seed)
+    wx, wy = wind_from_to_vector(_SESSION.wind_dir_deg)
     return {
         "scenario": SCENARIOS[scenario],
         "seed": seed,
@@ -119,6 +136,13 @@ def api_init(scenario: str, seed: int = Query(default=202601)) -> dict[str, Any]
         "terrain": _SESSION.terrain.to_dict(),
         "baseline": _SESSION.baseline.to_dict(),
         "optimized": _SESSION.optimized.to_dict(),
+        "manual": _TACTICAL.manual_sim.to_dict() if _TACTICAL.manual_sim else None,
+        "wui": compute_wui_risk(
+            _SESSION.optimized.cells,
+            wx * _SESSION.wind_speed_ms,
+            wy * _SESSION.wind_speed_ms,
+            0,
+        ),
     }
 
 
@@ -154,6 +178,21 @@ def api_step(req: StepRequest | None = None) -> dict[str, Any]:
         _SESSION.wind_speed_ms,
         _SESSION.seed,
     )
+    _TACTICAL.step_manual(
+        _SESSION.terrain,
+        _SESSION.wind_dir_deg,
+        _SESSION.wind_speed_ms,
+        _SESSION.seed,
+        _SESSION.optimized.tick,
+    )
+    wx, wy = wind_from_to_vector(_SESSION.wind_dir_deg)
+    _TACTICAL.record_snapshot(
+        _SESSION.optimized.tick,
+        _SESSION.baseline,
+        _SESSION.optimized,
+        wx * _SESSION.wind_speed_ms,
+        wy * _SESSION.wind_speed_ms,
+    )
 
     return {
         "tick": _SESSION.baseline.tick,
@@ -164,6 +203,13 @@ def api_step(req: StepRequest | None = None) -> dict[str, Any]:
         "wind_shifted": _SESSION.wind_shifted,
         "baseline": _SESSION.baseline.to_dict(),
         "optimized": _SESSION.optimized.to_dict(),
+        "manual": _TACTICAL.manual_sim.to_dict() if _TACTICAL.manual_sim else None,
+        "wui": compute_wui_risk(
+            _SESSION.optimized.cells,
+            wx * _SESSION.wind_speed_ms,
+            wy * _SESSION.wind_speed_ms,
+            _SESSION.optimized.tick,
+        ),
     }
 
 
@@ -384,3 +430,95 @@ def api_report() -> dict[str, Any]:
         "comparison": cmp_data,
         "fleet": [a.to_dict() for a in _SESSION.optimized.agents],
     }
+
+
+class CustomFirebreakRequest(BaseModel):
+    """Manual firebreak injection payload."""
+
+    cells: list[list[int]]
+    target_sim: Literal["manual", "optimized"] = "manual"
+
+
+@app.get("/api/wui")
+def api_wui() -> dict[str, Any]:
+    """Return WUI zone Time-To-Impact (TTI) and evacuation vectors for the live simulation."""
+    if _SESSION is None:
+        raise HTTPException(status_code=400, detail="Simulation not initialized.")
+    wx, wy = wind_from_to_vector(_SESSION.wind_dir_deg)
+    return compute_wui_risk(
+        _SESSION.optimized.cells,
+        wx * _SESSION.wind_speed_ms,
+        wy * _SESSION.wind_speed_ms,
+        _SESSION.optimized.tick,
+    )
+
+
+@app.post("/api/firebreak/custom")
+def api_firebreak_custom(req: CustomFirebreakRequest) -> dict[str, Any]:
+    """Inject up to 25 manual firebreak cells onto unburned cells in manual or optimized sim."""
+    if _SESSION is None:
+        raise HTTPException(status_code=400, detail="Simulation not initialized.")
+    try:
+        return _TACTICAL.inject_firebreaks(req.cells, req.target_sim, _SESSION.optimized)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/history/range")
+def api_history_range() -> dict[str, Any]:
+    """Return available tick bounds stored in the 120-tick history ring buffer."""
+    return _TACTICAL.get_range()
+
+
+@app.get("/api/history/{tick}")
+def api_history_tick(tick: int) -> dict[str, Any]:
+    """Retrieve a past tick snapshot instantaneously for lossless timeline scrubbing."""
+    snap = _TACTICAL.get_snapshot(tick)
+    if snap is None:
+        raise HTTPException(status_code=404, detail=f"Snapshot for tick {tick} not found in ring buffer.")
+    return snap
+
+
+class RagIngestRequest(BaseModel):
+    """Runtime SOP/rule ingestion payload."""
+
+    title: str
+    content: str
+
+
+class RagReasonRequest(BaseModel):
+    """Tactical RAG reasoning query."""
+
+    query: str
+    unit_id: str | None = None
+
+
+@app.post("/api/rag/ingest")
+def api_rag_ingest(req: RagIngestRequest) -> dict[str, Any]:
+    """Append a new SOP/calibration document to /data/rag_kb/ and re-index TF-IDF."""
+    if not req.title.strip() or not req.content.strip():
+        raise HTTPException(status_code=400, detail="Both title and content are required.")
+    return _RAG_AGENT.ingest_document(req.title, req.content)
+
+
+@app.post("/api/rag/reason")
+def api_rag_reason(req: RagReasonRequest) -> dict[str, Any]:
+    """Retrieve top SOP citations and recommend a calibrated pathway & resource plan."""
+    if _SESSION is None:
+        raise HTTPException(status_code=400, detail="Simulation not initialized. Call GET /api/init/{scenario} first.")
+    wx, wy = wind_from_to_vector(_SESSION.wind_dir_deg)
+    wui_status = compute_wui_risk(
+        _SESSION.optimized.cells,
+        wx * _SESSION.wind_speed_ms,
+        wy * _SESSION.wind_speed_ms,
+        _SESSION.optimized.tick,
+    )
+    return _RAG_AGENT.reason(
+        query=req.query,
+        unit_id=req.unit_id,
+        sim_state=_SESSION.optimized,
+        terrain=_SESSION.terrain,
+        wind_dir_deg=_SESSION.wind_dir_deg,
+        wind_speed_ms=_SESSION.wind_speed_ms,
+        wui_status=wui_status,
+    )

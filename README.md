@@ -2,6 +2,6 @@
 
 1. Start the FastAPI backend: `python -m uvicorn backend.main:app --reload --port 8000`
 2. Start the Vite frontend: `cd frontend; npm install; npm run dev`
-3. Open `http://localhost:5173` in your browser and ensure **Offline 3D** is selected in the top header bar (works 100% offline with zero API keys).
-4. Select a scenario (`CAL01`, `BLIND01`, `BLIND02`), click **PLAY** or **+10m**, and use **Inject Wind Shift (+90°)** to test dynamic re-routing.
-5. Run verification & deliverables anytime: `python backend/verify_pipeline.py` and `python backend/run_evaluation.py`.
+3. Open `http://localhost:5173` and select **OFFLINE 3D** (local `OrbitView` terrain, zero API keys required) or **LIVE SATELLITE 3D** (MapLibre + Esri World Imagery).
+4. Select a scenario (`CAL01`, `BLIND01`, `BLIND02`), step or play the simulation, draw manual firebreaks, and inspect WUI evacuation TTI or inject a `+90°` wind shift.
+5. Run verification and benchmark deliverables: `python backend/verify_pipeline.py` and `python backend/run_evaluation.py`.

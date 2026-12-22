@@ -1,47 +1,47 @@
-# FIRELINE TWIN — Technical Methodology
+# FIRELINE TWIN — Technical Specification
 
-## 1. Retrofit Data-Agnostic Pipeline
-`backend/adapter.py` normalizes heterogeneous environmental inputs (CSV, GeoTIFF, JSON) onto a canonical `64 × 64` grid (`100 m` resolution, `1.0 ha/cell`) as a `float32` tensor of shape `(8, 64, 64)`:
+## 1. Data Ingestion Pipeline
+`backend/adapter.py` normalizes heterogeneous environmental datasets onto a `64 × 64` grid (`100 m` resolution, `1.0 ha/cell`) as a `float32` tensor of shape `(8, 64, 64)`:
 
-1. **Deduplication & Schema Mapping:** Maps `cell_id` (`C0000`–`C4095`) to `(x, y)` coordinates and removes duplicate rows.
-2. **SI Unit Normalization:** Converts elevation (`ft → m`), wind speed (`km/h → m/s`), and thermal readings (`pct → [0, 1]`).
-3. **Corrupt & Sentinel Filtering:** Drops `-999.0` sentinels, empty strings, and out-of-range wind directions (`> 360°`).
-4. **Spatial Imputation:** Fills missing terrain/fuel/moisture cells via Euclidean Distance Transform (nearest-neighbor / IDW).
+1. **Deduplication & Indexing:** Maps `cell_id` (`C0000`–`C4095`) to `(x, y)` grid coordinates and removes duplicate rows.
+2. **SI Unit Normalization:** Converts elevation (`ft -> m`), wind speed (`km/h -> m/s`), and thermal readings (`pct -> [0, 1]`).
+3. **Sentinel & Bounds Filtering:** Drops `-999.0` sentinels, empty fields, and out-of-range wind directions (`> 360°`).
+4. **Spatial Imputation:** Fills missing cells via 2D Euclidean Distance Transform (`distance_transform_edt`).
 
-**Observed Data-Hygiene Audit (`backend/verify_pipeline.py`):**
-- Raw terrain rows: `4,186` (`90` duplicate rows removed)
+**Observed Audit (`backend/verify_pipeline.py`):**
+- Raw terrain rows: `4,186` (`90` duplicates removed)
 - Raw weather rows: `1,571` (`75` corrupt rows dropped)
 - Resources loaded: `6` units (`U1`–`U6`)
-- Canonical output tensor: `(8, 64, 64)` `float32`, `0` NaNs, `0` Infs
+- Output tensor: `(8, 64, 64)` `float32`, `0` NaNs, `0` Infs
 
 ---
 
-## 2. Hybrid Physics & Predictive Core
-`backend/physics.py` models wildfire spread on a 8-connected Moore neighborhood (`10 min/tick`) using an NHESS-inspired Cellular Automata formulation:
+## 2. Physics & Predictive Core
+`backend/physics.py` models wildfire spread on an 8-connected Moore neighborhood (`10 min/tick`) using an NHESS-inspired Cellular Automata kernel:
 
 $$p_{\text{spread}} = \min\!\left(0.95,\; \frac{p_{\text{base}} \cdot p_{\text{wind}} \cdot p_{\text{slope}}}{d_{\text{diag}}}\right)$$
 
 - **Directional Wind Factor:**
   $$p_{\text{wind}} = \exp\!\left(V \left(c_1 + c_2(\cos\theta - 1)\right)\right), \quad c_1 = 0.045,\; c_2 = 0.131$$
-  where $V$ is wind speed ($\text{m/s}$) and $\theta$ is the angle between spread direction and downwind vector.
+  where $V$ is wind speed ($\text{m/s}$) and $\theta$ is the angle between spread direction and the downwind vector.
 - **Steep-Slope Regime Switch ($>25^\circ$):**
   $$p_{\text{slope}} = \exp(a_s \cdot \phi), \quad a_s = \begin{cases} 0.095 & \phi > 25^\circ \\ 0.068 & \phi \le 25^\circ \end{cases}$$
-- **Wind-Driven Spotting & Validation:** Supports ember spotting jumps under high-wind regimes and is calibrated against `CAL01` ground truth (`calibration_truth.csv`) using AUROC, PR-AUC, and Brier Score across spatial checkpoints.
+- **Validation:** Calibrated against `CAL01` ground truth (`calibration_truth.csv`) via AUROC, PR-AUC, and Brier Score across evaluation checkpoints.
 
 ---
 
-## 3. The Blackout (Partial Observability)
-`backend/blackout.py` reconstructs fire state under sensor outages and delayed telemetry:
+## 3. Sensor Blackout Reconstruction
+`backend/blackout.py` reconstructs fire belief state under sensor outages and delayed telemetry:
 
 1. **Strict Causality:** At any `checkpoint`, only packets with `available_step <= checkpoint` are ingested (verified across all `15` checkpoints of `CAL01`, `BLIND01`, and `BLIND02` with `0` causality leaks).
-2. **Bayesian Sensor-Reliability Weighting:** Conflicting observations at `(event_step, x, y)` are fused via log-odds updates weighted by source priors (`GROUND_A`, `DRONE_A`, `DRONE_B`, `SAT_A`) and per-packet `quality_hint`.
-3. **Stale-Packet Roll-Forward:** Observations with `event_step < checkpoint` are rolled forward to `checkpoint` using `physics.roll_forward_belief` under resolved causal weather.
-4. **30-Trial Monte Carlo Forecasting:** Samples `30` stochastic CA trajectories from the reconstructed belief state to output `64 × 64` `p_active`, `p_cumulative`, `p_new_30m` ($+3$ ticks), and `p_new_60m` ($+6$ ticks) matrices alongside `blackout_mask` and `conflict_mask`.
+2. **Bayesian Sensor Weighting:** Conflicting observations at `(event_step, x, y)` are fused via log-odds updates weighted by source reliability priors (`GROUND_A`, `DRONE_A`, `DRONE_B`, `SAT_A`) and `quality_hint`.
+3. **Stale-Packet Roll-Forward:** Observations with `event_step < checkpoint` are rolled forward to `checkpoint` via `physics.roll_forward_belief` under resolved causal weather.
+4. **Monte Carlo Forecasting:** Samples `30` CA trajectories from the reconstructed belief state to output `64 × 64` `p_active`, `p_cumulative`, `p_new_30m` ($+3$ ticks), and `p_new_60m` ($+6$ ticks) matrices alongside `blackout_mask` and `conflict_mask`.
 
 ---
 
 ## 4. Multi-Agent Optimization & Benchmarks
-`backend/agents.py` compares greedy proximity dispatch (`baseline`), risk-weighted Hungarian assignment via `scipy.optimize.linear_sum_assignment` (`optimized`), and proactive downwind firebreak placement (`optimized_firebreaks`) across `30` paired-seed trials with a `+90°` wind shift injected at `T = 12` (`/outputs/monte_carlo_benchmark.json`):
+`backend/agents.py` compares greedy proximity dispatch (`baseline`), risk-weighted Hungarian assignment via `scipy.optimize.linear_sum_assignment` (`optimized`), and proactive downwind firebreak placement (`optimized_firebreaks`) across `30` paired-seed trials with a `+90°` wind shift at `T = 12` (`/outputs/monte_carlo_benchmark.json`):
 
 | Strategy | Burned Area (ha) | Containment Time (min) | Resource Consumption | Travel Distance (km) |
 | :--- | :---: | :---: | :---: | :---: |
@@ -54,4 +54,4 @@ $$p_{\text{spread}} = \min\!\left(0.95,\; \frac{p_{\text{base}} \cdot p_{\text{w
 ## 5. Assumptions & Limitations
 - **CA Approximation of Rothermel:** Uses a discrete 8-neighbor Cellular Automata kernel rather than continuous PDE/Rothermel surface-fire integration.
 - **Grid & Time Quantization:** Fixed `100 m` spatial cells (`64 × 64`) and `10 min` discrete ticks; sub-cell flame-front geometry and spot-fire aerodynamics are approximated.
-- **Synthetic Benchmark Scope:** `BLIND01`/`BLIND02` sensor blackouts, resource capacities, and wind-shift evaluations are benchmarked on synthetic/simulated telemetry streams rather than live field incidents.
+- **Synthetic Benchmark Scope:** `BLIND01`/`BLIND02` sensor blackouts, resource capacities, and wind-shift evaluations are benchmarked on synthetic telemetry streams rather than live field incidents.

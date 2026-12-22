@@ -146,7 +146,7 @@ def reconstruct_and_forecast(
     h1 = int(cp_meta["forecast_horizon_steps_1"]) if cp_meta else TICKS_30M
     h2 = int(cp_meta["forecast_horizon_steps_2"]) if cp_meta else TICKS_60M
 
-    # 1. Strict causality: available_step <= checkpoint
+    # Strict causality: discard packets unavailable at checkpoint
     valid_thermal = [
         r for r in thermal_rows
         if r["scenario_id"] == scenario and int(r["available_step"]) <= checkpoint
@@ -157,7 +157,6 @@ def reconstruct_and_forecast(
         weather_rows, scenario, checkpoint, horizon_steps=h2
     )
 
-    # 2. Group thermal packets by (event_step, x, y) for Bayesian conflict resolution
     obs_by_step_cell: dict[int, dict[tuple[int, int], list[tuple[float, float, float]]]] = defaultdict(
         lambda: defaultdict(list)
     )
@@ -181,7 +180,6 @@ def reconstruct_and_forecast(
         if ev_step >= max(0, checkpoint - 3):
             recently_observed[y, x] = 1
 
-    # 3. Resolve conflicts and roll stale event_step packets forward via physics.py
     conflict_mask = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.uint8)
     blackout_mask = (recently_observed == 0).astype(np.uint8)
 
@@ -225,7 +223,6 @@ def reconstruct_and_forecast(
 
     reconstructed_active_prob[terrain.non_flammable == 1] = 0.0
 
-    # 4. Run 30 Monte Carlo CA trials from reconstructed belief state
     active_hits = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
     cum_hits = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
     new_30m_hits = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
@@ -265,7 +262,6 @@ def reconstruct_and_forecast(
     p_new_30m = new_30m_hits / float(n_trials)
     p_new_60m = new_60m_hits / float(n_trials)
 
-    # 5. Calibration truth evaluation if available for this scenario/checkpoint
     truth_pts = [
         r for r in truth_rows
         if r["scenario_id"] == scenario and int(r["cutoff_step"]) == checkpoint and int(r["burning_now"]) == 1
